@@ -21,6 +21,41 @@ modules:
       viewportSize: medium
       title: Release Risk Guardian
       icon: https://developer.atlassian.com/platform/forge/images/issue-panel-icon.svg
+  rovo:agent:
+    - key: release-risk-guardian-agent
+      name: Release Risk Guardian
+      description: Explains deterministic release risk scores, contributing Jira/Confluence signals, and team/goal context without altering the score.
+      prompt: resource:prompts-resource;risk.md
+      conversationStarters:
+        - Explain the release risk score and next actions for this issue
+        - Who should review this release and what teams or goals are involved?
+        - Are any risk signals or runbook checks missing or unavailable?
+      actions:
+        - get-risk-assessment
+        - get-people-context
+  action:
+    - key: get-risk-assessment
+      name: Get Release Risk Assessment
+      function: get-risk-assessment-fn
+      actionVerb: GET
+      description: Retrieves the deterministic release risk score, level, reasons with issue keys, missing sources, linked checklist, and suggested reviewers for a Jira issue.
+      inputs:
+        issueKey:
+          title: Issue Key
+          type: string
+          required: true
+          description: The Jira issue key to inspect (for example, RRG-12).
+    - key: get-people-context
+      name: Get Release People Context
+      function: get-people-context-fn
+      actionVerb: GET
+      description: Retrieves Teamwork Graph context for a Jira issue including the assignee's teams, recent commenters, and linked goals.
+      inputs:
+        issueKey:
+          title: Issue Key
+          type: string
+          required: true
+          description: The Jira issue key to look up people and goal context for.
   function:
     - key: issue-updated-handler
       handler: trigger.handler
@@ -28,7 +63,13 @@ modules:
       handler: jira-admin-page.handler
     - key: resolver-2
       handler: jira-issue-panel.handler
+    - key: get-risk-assessment-fn
+      handler: rovo-actions.getRiskAssessment
+    - key: get-people-context-fn
+      handler: rovo-actions.getPeopleContext
 resources:
+  - key: prompts-resource
+    path: prompts
   - key: issue-panel-ui
     path: src/frontend/issue-panel.jsx
   - key: main-custom-ui
@@ -42,6 +83,12 @@ permissions:
     - write:jira-work
     - search:confluence
     - storage:app
+    - read:graph:issue:jira
+    - read:graph:issue-status:jira
+    - read:graph:issue-comment:jira
+    - read:graph:user:atlassian
+    - read:graph:team:atlassian
+    - read:graph:goal:atlassian
 app:
   runtime:
     name: nodejs24.x

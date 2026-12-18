@@ -15,7 +15,10 @@ import ForgeReconciler, {
   Text,
   useProductContext,
 } from '@forge/react';
-import { invoke } from '@forge/bridge';
+import { invoke, rovo } from '@forge/bridge';
+
+const ROVO_AGENT_KEY = 'release-risk-guardian-agent';
+const ROVO_AGENT_NAME = 'Release Risk Guardian';
 
 const LEVEL_APPEARANCE = {
   Low: 'success',
@@ -46,6 +49,8 @@ const IssuePanel = () => {
   const [record, setRecord] = useState(null);
   const [loading, setLoading] = useState(true);
   const [recalculating, setRecalculating] = useState(false);
+  const [openingRovo, setOpeningRovo] = useState(false);
+  const [rovoMessage, setRovoMessage] = useState(null);
   const [error, setError] = useState(null);
 
   const loadAssessment = useCallback(async () => {
@@ -81,6 +86,43 @@ const IssuePanel = () => {
     }
   };
 
+  const handleExplainWithRovo = async () => {
+    if (!issueKey) {
+      return;
+    }
+    setOpeningRovo(true);
+    setRovoMessage(null);
+    try {
+      const isEnabled = typeof rovo?.isEnabled === 'function' ? await rovo.isEnabled() : true;
+      if (!isEnabled) {
+        setRovoMessage(
+          'Rovo is not enabled or available on this Jira site. Ask an administrator to enable Rovo, or review the risk breakdown and checklist directly in this panel.',
+        );
+        return;
+      }
+
+      await rovo.open({
+        type: 'forge',
+        agentKey: ROVO_AGENT_KEY,
+        agentName: ROVO_AGENT_NAME,
+        prompt: `Explain the release risk assessment, team/goal context, and next actions for ${issueKey}.`,
+      });
+    } catch (err) {
+      const detail = err?.message ? ` (${err.message})` : '';
+      setRovoMessage(
+        `Rovo is unavailable right now${detail}. You can still use the deterministic risk score, reasons, and suggested reviewers shown in this panel.`,
+      );
+    } finally {
+      setOpeningRovo(false);
+    }
+  };
+
+  const rovoNotice = rovoMessage ? (
+    <SectionMessage appearance="information" title="Rovo unavailable">
+      <Text>{rovoMessage}</Text>
+    </SectionMessage>
+  ) : null;
+
   if (!productContext || loading) {
     return (
       <Box padding="space.150">
@@ -99,9 +141,13 @@ const IssuePanel = () => {
           <SectionMessage appearance="error" title="Could not load assessment">
             <Text>{error}</Text>
           </SectionMessage>
+          {rovoNotice}
           <Inline space="space.100">
             <LoadingButton appearance="primary" isLoading={recalculating} onClick={handleRecalculate}>
               Recalculate
+            </LoadingButton>
+            <LoadingButton appearance="default" isLoading={openingRovo} onClick={handleExplainWithRovo}>
+              Explain with Rovo
             </LoadingButton>
           </Inline>
         </Stack>
@@ -112,15 +158,23 @@ const IssuePanel = () => {
   if (!record) {
     return (
       <Box padding="space.150">
-        <EmptyState
-          header="No release risk assessment yet"
-          description="Move this issue to Ready for Release or run an assessment now."
-          primaryAction={
-            <LoadingButton appearance="primary" isLoading={recalculating} onClick={handleRecalculate}>
-              Recalculate
-            </LoadingButton>
-          }
-        />
+        <Stack space="space.150">
+          {rovoNotice}
+          <EmptyState
+            header="No release risk assessment yet"
+            description="Move this issue to Ready for Release or run an assessment now."
+            primaryAction={
+              <LoadingButton appearance="primary" isLoading={recalculating} onClick={handleRecalculate}>
+                Recalculate
+              </LoadingButton>
+            }
+            secondaryAction={
+              <LoadingButton appearance="default" isLoading={openingRovo} onClick={handleExplainWithRovo}>
+                Explain with Rovo
+              </LoadingButton>
+            }
+          />
+        </Stack>
       </Box>
     );
   }
@@ -132,10 +186,14 @@ const IssuePanel = () => {
           <SectionMessage appearance="warning" title="Cannot assess release risk">
             <Text>{record.message || 'cannot assess: no component'}</Text>
           </SectionMessage>
+          {rovoNotice}
           <Text>Last run: {formatTimestamp(record.assessedAt)}</Text>
           <Inline space="space.100">
             <LoadingButton appearance="primary" isLoading={recalculating} onClick={handleRecalculate}>
               Recalculate
+            </LoadingButton>
+            <LoadingButton appearance="default" isLoading={openingRovo} onClick={handleExplainWithRovo}>
+              Explain with Rovo
             </LoadingButton>
           </Inline>
         </Stack>
@@ -153,17 +211,24 @@ const IssuePanel = () => {
   return (
     <Box padding="space.150">
       <Stack space="space.200">
-        <Inline spread="space-between" alignBlock="center">
+        <Inline spread="space-between" alignBlock="center" shouldWrap>
           <Inline space="space.150" alignBlock="center">
             <Heading size="large">{assessment.score} / 100</Heading>
             <Lozenge appearance={lozengeAppearance} isBold>
               {assessment.level}
             </Lozenge>
           </Inline>
-          <LoadingButton appearance="primary" isLoading={recalculating} onClick={handleRecalculate}>
-            Recalculate
-          </LoadingButton>
+          <Inline space="space.100">
+            <LoadingButton appearance="default" isLoading={openingRovo} onClick={handleExplainWithRovo}>
+              Explain with Rovo
+            </LoadingButton>
+            <LoadingButton appearance="primary" isLoading={recalculating} onClick={handleRecalculate}>
+              Recalculate
+            </LoadingButton>
+          </Inline>
         </Inline>
+
+        {rovoNotice}
 
         <Stack space="space.050">
           <Text>Components: {componentsLabel}</Text>
