@@ -1,0 +1,50 @@
+modules:
+  trigger:
+    - key: issue-updated-trigger
+      function: issue-updated-handler
+      events:
+        - avi:jira:updated:issue
+      filter:
+        ignoreSelf: true
+  jira:adminPage:
+    - key: jira-admin-page
+      resource: main-custom-ui/entry
+      resolver:
+        function: resolver
+      title: Admin page
+  jira:issuePanel:
+    - key: jira-issue-panel
+      resource: issue-panel-ui
+      render: native
+      resolver:
+        function: resolver-2
+      viewportSize: medium
+      title: Release Risk Guardian
+      icon: https://developer.atlassian.com/platform/forge/images/issue-panel-icon.svg
+  function:
+    - key: issue-updated-handler
+      handler: trigger.handler
+    - key: resolver
+      handler: jira-admin-page.handler
+    - key: resolver-2
+      handler: jira-issue-panel.handler
+resources:
+  - key: issue-panel-ui
+    path: src/frontend/issue-panel.jsx
+  - key: main-custom-ui
+    path: static/main-custom-ui/build
+    entry:
+      entry: jira-admin-page.html
+      entry-2: jira-issue-panel.html
+permissions:
+  scopes:
+    - read:jira-work
+    - write:jira-work
+    - search:confluence
+    - storage:app
+app:
+  runtime:
+    name: nodejs24.x
+    memoryMB: 256
+    architecture: arm64
+  id: ari:cloud:ecosystem::app/3d71e0a5-783e-4863-9686-cfa6edc15989
