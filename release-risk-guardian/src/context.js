@@ -4,7 +4,9 @@
 
 import api, { route } from '@forge/api';
 import { kvs } from '@forge/kvs';
+import { clearIssueOverride } from './overrides.js';
 import { scoreReleaseRisk } from './scorer.js';
+import { deriveProjectKeyFromIssueKey, getProjectSettings } from './settings.js';
 import {
   createUnavailableContext,
   DEFAULT_LOOKBACK_DAYS,
@@ -628,8 +630,11 @@ export async function saveIssueAssessment(record, storage = kvs) {
  */
 export async function assessAndSaveIssue(issueKey, options = {}) {
   const storage = options.deps?.storage ?? kvs;
+  const projectKey = deriveProjectKeyFromIssueKey(issueKey);
+  const settings = options.settings ?? (await getProjectSettings(projectKey, storage));
+  const lookbackDays = options.lookbackDays ?? settings.lookbackDays;
   const assessedAt = new Date().toISOString();
-  const contextResult = await buildIssueContext(issueKey, options);
+  const contextResult = await buildIssueContext(issueKey, { ...options, lookbackDays });
 
   /** @type {import('./types.js').StoredAssessmentRecord} */
   const record =
@@ -656,5 +661,6 @@ export async function assessAndSaveIssue(issueKey, options = {}) {
         };
 
   await saveIssueAssessment(record, storage);
+  await clearIssueOverride(issueKey, storage);
   return record;
 }

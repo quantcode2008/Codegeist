@@ -123,6 +123,8 @@ describe('getRiskAssessment Rovo action', () => {
       checklistIssueKey: 'TEST-99',
       assessedAt: '2026-12-18T00:00:00.000Z',
       source: 'stored_assessment',
+      blockThreshold: 70,
+      overrideActive: false,
     });
   });
 

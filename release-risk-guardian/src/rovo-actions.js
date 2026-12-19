@@ -6,7 +6,9 @@ import api, { route } from '@forge/api';
 import { kvs } from '@forge/kvs';
 import { buildIssueContext, getLatestStorageKey } from './context.js';
 import { assertUserCanViewIssue } from './jira-issue-panel.js';
+import { getActiveOverride } from './overrides.js';
 import { scoreReleaseRisk } from './scorer.js';
+import { deriveProjectKeyFromIssueKey, getProjectSettings } from './settings.js';
 import { buildJiraIssueAri, fetchPeopleContext } from './twg.js';
 
 const MAX_REASON_ISSUE_KEYS = 10;
@@ -56,7 +58,7 @@ export function extractCloudId(context) {
  * @param {'stored_assessment'|'live_readonly_assessment'} source
  * @returns {Object}
  */
-function formatCompactRiskResponse(record, source) {
+function formatCompactRiskResponse(record, source, extra = {}) {
   return {
     issueKey: record.issueKey,
     status: record.status,
@@ -75,6 +77,7 @@ function formatCompactRiskResponse(record, source) {
     checklistIssueKey: record.checklistIssueKey ?? null,
     assessedAt: record.assessedAt ?? null,
     source,
+    ...extra,
   };
 }
 
@@ -98,12 +101,18 @@ export async function getRiskAssessment(payload, _context, deps = {}) {
 
   await assertUserCanViewIssue(issueKey, requestJiraAsUser);
 
+  const settings = await getProjectSettings(deriveProjectKeyFromIssueKey(issueKey), storage);
   const stored = await storage.get(getLatestStorageKey(issueKey));
   if (stored) {
-    return formatCompactRiskResponse(stored, 'stored_assessment');
+    const activeOverride = await getActiveOverride(issueKey, stored, storage);
+    return formatCompactRiskResponse(stored, 'stored_assessment', {
+      blockThreshold: settings.blockThreshold,
+      overrideActive: Boolean(activeOverride),
+    });
   }
 
   const contextResult = await (deps.buildIssueContext ?? buildIssueContext)(issueKey, {
+    lookbackDays: settings.lookbackDays,
     deps: {
       requestJira: requestJiraAsUser,
       requestConfluence: requestConfluenceAsUser,
@@ -133,7 +142,10 @@ export async function getRiskAssessment(payload, _context, deps = {}) {
           assessedAt: new Date().toISOString(),
         };
 
-  return formatCompactRiskResponse(liveRecord, 'live_readonly_assessment');
+  return formatCompactRiskResponse(liveRecord, 'live_readonly_assessment', {
+    blockThreshold: settings.blockThreshold,
+    overrideActive: false,
+  });
 }
 
 /**

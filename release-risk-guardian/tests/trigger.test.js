@@ -119,19 +119,23 @@ describe('trigger handler', () => {
 
   test('skips non-matching status updates without logging an assessment', async () => {
     const logSpy = jest.spyOn(console, 'log').mockImplementation(() => {});
+    const storage = createMemoryStorage();
 
-    const result = await handler({
-      issue: { key: 'TEST-50' },
-      changelog: {
-        items: [
-          {
-            fieldId: 'status',
-            fromString: 'To Do',
-            toString: 'In Review',
-          },
-        ],
+    const result = await handler(
+      {
+        issue: { key: 'TEST-50' },
+        changelog: {
+          items: [
+            {
+              fieldId: 'status',
+              fromString: 'To Do',
+              toString: 'In Review',
+            },
+          ],
+        },
       },
-    });
+      { deps: { storage } },
+    );
 
     expect(result).toEqual({ skipped: true });
     expect(logSpy).not.toHaveBeenCalled();

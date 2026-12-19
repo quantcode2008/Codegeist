@@ -7,6 +7,7 @@ export const DEFAULT_BLOCK_THRESHOLD = 70;
 export const DEFAULT_LOOKBACK_DAYS = 14;
 export const MAX_HISTORY_ENTRIES = 10;
 export const MAX_REVIEWER_SUGGESTIONS = 3;
+export const MIN_OVERRIDE_JUSTIFICATION_LENGTH = 15;
 
 export const SOURCE_STATUS = Object.freeze({
   AVAILABLE: 'available',
@@ -109,6 +110,31 @@ export const SIGNAL_KEYS = Object.freeze({
  * @property {'Low'|'Medium'|'High'|'Critical'} level - Risk band derived from score.
  * @property {AssessmentReason[]} reasons - Scored rule explanations with issue keys.
  * @property {MissingSource[]} missingSources - Data sources marked "unavailable".
+ */
+
+/**
+ * Per-project configuration stored in @forge/kvs.
+ *
+ * @typedef {Object} ProjectSettings
+ * @property {string} targetStatus - Issue status that triggers automatic assessments.
+ * @property {number} blockThreshold - Risk score threshold (0-100) at or above which transitions block.
+ * @property {number} lookbackDays - Number of days to look back for recent incidents (1-90).
+ * @property {boolean} createChecklistTask - Whether to create a linked Task checklist for High/Critical risk.
+ */
+
+/**
+ * Admin override record allowing a transition even when score >= blockThreshold.
+ * Cancelled automatically whenever a new assessment runs.
+ *
+ * @typedef {Object} AssessmentOverride
+ * @property {string} issueKey - Jira issue key.
+ * @property {string} accountId - Atlassian accountId of the project admin who approved the override.
+ * @property {string} displayName - Display name of the project admin.
+ * @property {string} overriddenAt - ISO 8601 timestamp when override was recorded.
+ * @property {string} justification - Admin justification (>= 15 characters).
+ * @property {number} score - Assessment score at the time of override.
+ * @property {'Low'|'Medium'|'High'|'Critical'} level - Assessment risk level at the time of override.
+ * @property {string} assessedAt - ISO timestamp linking this override to a specific assessment run.
  */
 
 /**

@@ -5,7 +5,9 @@
 import api, { route } from '@forge/api';
 import { kvs } from '@forge/kvs';
 import { buildIssueContext, saveIssueAssessment } from './context.js';
+import { clearIssueOverride } from './overrides.js';
 import { scoreReleaseRisk } from './scorer.js';
+import { deriveProjectKeyFromIssueKey, getProjectSettings } from './settings.js';
 import { RISK_LEVELS, SIGNAL_KEYS } from './types.js';
 
 const COMMENT_PAGE_SIZE = 100;
@@ -518,8 +520,11 @@ export async function ensureChecklistTask({
 export async function assessAndApplyActions(issueKey, options = {}) {
   const storage = options.deps?.storage ?? kvs;
   const requestJira = options.deps?.requestJira ?? ((...args) => api.asApp().requestJira(...args));
+  const settings =
+    options.settings ?? (await getProjectSettings(deriveProjectKeyFromIssueKey(issueKey), storage));
+  const lookbackDays = options.lookbackDays ?? settings.lookbackDays;
   const assessedAt = new Date().toISOString();
-  const contextResult = await buildIssueContext(issueKey, options);
+  const contextResult = await buildIssueContext(issueKey, { ...options, lookbackDays });
 
   /** @type {import('./types.js').StoredAssessmentRecord} */
   const record =
@@ -551,18 +556,20 @@ export async function assessAndApplyActions(issueKey, options = {}) {
           assessedAt,
         };
 
-  try {
-    const checklistOutcome = await ensureChecklistTask({
-      issueKey,
-      projectKey: contextResult.meta?.projectKey ?? null,
-      record,
-      existingLinks: contextResult.meta?.existingLinks ?? [],
-      requestJira,
-      storage,
-    });
-    record.checklistIssueKey = checklistOutcome.checklistIssueKey;
-  } catch (error) {
-    record.actionWarnings.push(error?.message || String(error));
+  if (settings.createChecklistTask !== false) {
+    try {
+      const checklistOutcome = await ensureChecklistTask({
+        issueKey,
+        projectKey: contextResult.meta?.projectKey ?? null,
+        record,
+        existingLinks: contextResult.meta?.existingLinks ?? [],
+        requestJira,
+        storage,
+      });
+      record.checklistIssueKey = checklistOutcome.checklistIssueKey;
+    } catch (error) {
+      record.actionWarnings.push(error?.message || String(error));
+    }
   }
 
   try {
@@ -578,5 +585,6 @@ export async function assessAndApplyActions(issueKey, options = {}) {
   }
 
   await saveIssueAssessment(record, storage);
+  await clearIssueOverride(issueKey, storage);
   return record;
 }

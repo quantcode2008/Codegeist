@@ -6,12 +6,18 @@ modules:
         - avi:jira:updated:issue
       filter:
         ignoreSelf: true
-  jira:adminPage:
-    - key: jira-admin-page
-      resource: main-custom-ui/entry
+  jira:workflowValidator:
+    - key: release-risk-validator
+      name: Release Risk Guardian Gate
+      description: Blocks transition when the stored release risk score meets or exceeds the configured threshold without an active project-admin override.
+      function: workflow-validator-fn
+  jira:projectSettingsPage:
+    - key: release-risk-settings
+      resource: project-settings-ui
+      render: native
       resolver:
-        function: resolver
-      title: Admin page
+        function: settings-resolver
+      title: Release Risk Guardian
   jira:issuePanel:
     - key: jira-issue-panel
       resource: issue-panel-ui
@@ -59,8 +65,10 @@ modules:
   function:
     - key: issue-updated-handler
       handler: trigger.handler
-    - key: resolver
-      handler: jira-admin-page.handler
+    - key: workflow-validator-fn
+      handler: validator.handler
+    - key: settings-resolver
+      handler: jira-project-settings.handler
     - key: resolver-2
       handler: jira-issue-panel.handler
     - key: get-risk-assessment-fn
@@ -72,11 +80,8 @@ resources:
     path: prompts
   - key: issue-panel-ui
     path: src/frontend/issue-panel.jsx
-  - key: main-custom-ui
-    path: static/main-custom-ui/build
-    entry:
-      entry: jira-admin-page.html
-      entry-2: jira-issue-panel.html
+  - key: project-settings-ui
+    path: src/frontend/project-settings.jsx
 permissions:
   scopes:
     - read:jira-work

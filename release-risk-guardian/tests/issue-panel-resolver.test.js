@@ -4,7 +4,9 @@ import {
   assertUserCanViewIssue,
   handleGetAssessment,
   handleRecalculateAssessment,
+  handleSubmitOverride,
 } from '../src/jira-issue-panel.js';
+import { DEFAULT_PROJECT_SETTINGS } from '../src/settings.js';
 
 function makeJsonResponse(body, { ok = true, status = 200 } = {}) {
   return {
@@ -85,23 +87,36 @@ describe('issue panel resolvers', () => {
     expect(storage.get).not.toHaveBeenCalled();
   });
 
-  test('handleGetAssessment returns stored record for authorized users', async () => {
+  test('handleGetAssessment returns stored record and metadata for authorized users', async () => {
     const storedRecord = { issueKey: 'TEST-2', status: 'assessed', assessment: { score: 15 } };
     const storage = createMemoryStorage({
       [getLatestStorageKey('TEST-2')]: storedRecord,
     });
-    const requestJiraAsUser = jest.fn().mockResolvedValueOnce(
-      makeJsonResponse({
-        permissions: { BROWSE_PROJECTS: { havePermission: true } },
-      }),
-    );
+    const requestJiraAsUser = jest
+      .fn()
+      .mockResolvedValueOnce(
+        makeJsonResponse({
+          permissions: { BROWSE_PROJECTS: { havePermission: true } },
+        }),
+      )
+      .mockResolvedValueOnce(
+        makeJsonResponse({
+          permissions: { ADMINISTER_PROJECTS: { havePermission: false } },
+        }),
+      );
 
     const res = await handleGetAssessment(
       { context: { extension: { issue: { key: 'TEST-2' } } } },
       { requestJiraAsUser, storage },
     );
 
-    expect(res).toEqual({ issueKey: 'TEST-2', record: storedRecord });
+    expect(res).toEqual({
+      issueKey: 'TEST-2',
+      record: storedRecord,
+      settings: DEFAULT_PROJECT_SETTINGS,
+      override: null,
+      isProjectAdmin: false,
+    });
   });
 
   test('handleRecalculateAssessment rejects unauthorized users before running assessment', async () => {
@@ -127,19 +142,65 @@ describe('issue panel resolvers', () => {
       status: 'assessed',
       assessment: { score: 30, level: 'Medium', reasons: [], missingSources: [] },
     };
+    const storage = createMemoryStorage();
     const assessAndApplyActions = jest.fn().mockResolvedValueOnce(freshRecord);
-    const requestJiraAsUser = jest.fn().mockResolvedValueOnce(
-      makeJsonResponse({
-        permissions: { BROWSE_PROJECTS: { havePermission: true } },
-      }),
-    );
+    const requestJiraAsUser = jest
+      .fn()
+      .mockResolvedValueOnce(
+        makeJsonResponse({
+          permissions: { BROWSE_PROJECTS: { havePermission: true } },
+        }),
+      )
+      .mockResolvedValueOnce(
+        makeJsonResponse({
+          permissions: { ADMINISTER_PROJECTS: { havePermission: true } },
+        }),
+      );
 
     const res = await handleRecalculateAssessment(
       { context: { extension: { issue: { key: 'TEST-4' } } } },
-      { requestJiraAsUser, assessAndApplyActions },
+      { requestJiraAsUser, assessAndApplyActions, storage },
     );
 
     expect(assessAndApplyActions).toHaveBeenCalledWith('TEST-4', undefined);
-    expect(res).toEqual({ issueKey: 'TEST-4', record: freshRecord });
+    expect(res).toEqual({
+      issueKey: 'TEST-4',
+      record: freshRecord,
+      settings: DEFAULT_PROJECT_SETTINGS,
+      override: null,
+      isProjectAdmin: true,
+    });
+  });
+
+  test('handleSubmitOverride enforces view permission and project admin override rules', async () => {
+    const storage = createMemoryStorage({
+      [getLatestStorageKey('TEST-5')]: {
+        issueKey: 'TEST-5',
+        status: 'assessed',
+        assessment: { score: 80, level: 'Critical' },
+        assessedAt: '2026-12-19T00:00:00.000Z',
+      },
+    });
+    const requestJiraAsUser = jest.fn(async (routeObj) => {
+      if (routeObj.value.includes('BROWSE_PROJECTS')) {
+        return makeJsonResponse({ permissions: { BROWSE_PROJECTS: { havePermission: true } } });
+      }
+      if (routeObj.value.includes('ADMINISTER_PROJECTS')) {
+        return makeJsonResponse({ permissions: { ADMINISTER_PROJECTS: { havePermission: true } } });
+      }
+      return makeJsonResponse({ accountId: 'acc-1', displayName: 'Admin User' });
+    });
+
+    const res = await handleSubmitOverride(
+      {
+        context: { accountId: 'acc-1', extension: { issue: { key: 'TEST-5' } } },
+        payload: { justification: 'Hotfix reviewed and approved by engineering lead.' },
+      },
+      { requestJiraAsUser, storage },
+    );
+
+    expect(res.issueKey).toBe('TEST-5');
+    expect(res.override.displayName).toBe('Admin User');
+    expect(res.override.score).toBe(80);
   });
 });

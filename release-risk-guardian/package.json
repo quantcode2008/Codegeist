@@ -1,7 +1,9 @@
 {
   "type": "module",
   "scripts": {
-    "test": "node --experimental-vm-modules node_modules/jest/bin/jest.js"
+    "test": "node --experimental-vm-modules node_modules/jest/bin/jest.js",
+    "lint": "NODE_OPTIONS=\"${NODE_OPTIONS:+$NODE_OPTIONS }--import data:text/javascript,import%20https%20from%20%22node:https%22;https.globalAgent.options.timeout=60000;\" forge lint",
+    "deploy:dev": "NODE_OPTIONS=\"${NODE_OPTIONS:+$NODE_OPTIONS }--import data:text/javascript,import%20https%20from%20%22node:https%22;https.globalAgent.options.timeout=60000;\" forge deploy -e development"
   },
   "dependencies": {
     "@forge/api": "^8.0.0",

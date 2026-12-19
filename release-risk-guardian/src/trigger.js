@@ -1,9 +1,11 @@
 /**
  * @file Jira issue-updated trigger handler.
- * Acts only when an issue's status changes to the target release-readiness status.
+ * Acts only when an issue's status changes to the configured target release-readiness status.
  */
 
+import { kvs } from '@forge/kvs';
 import { assessAndApplyActions } from './actions.js';
+import { deriveProjectKeyFromIssueKey, getProjectSettings } from './settings.js';
 import { DEFAULT_TARGET_STATUS } from './types.js';
 
 /**
@@ -31,19 +33,24 @@ export function hasStatusChangedTo(event, targetStatus = DEFAULT_TARGET_STATUS) 
 /**
  * Forge trigger entry point for `avi:jira:updated:issue`.
  * Builds live release-risk context from Jira & Confluence, runs deterministic scoring,
- * creates at most one checklist Task if High/Critical, posts/updates one comment,
- * persists the assessment to @forge/kvs, and logs the result.
+ * creates at most one checklist Task if High/Critical (when enabled), posts/updates one comment,
+ * persists the assessment to @forge/kvs (cancelling any prior override), and logs the result.
  *
  * @param {Object} event - Jira issue updated event payload.
  * @param {Object} [options] - Optional overrides/dependencies (used in tests).
  * @returns {Promise<Object>}
  */
 export async function handler(event, options = {}) {
-  if (!hasStatusChangedTo(event, DEFAULT_TARGET_STATUS)) {
+  const issueKey = event?.issue?.key ?? null;
+  const projectKey =
+    event?.issue?.fields?.project?.key ?? deriveProjectKeyFromIssueKey(issueKey);
+  const storage = options.deps?.storage ?? kvs;
+  const settings = options.settings ?? (await getProjectSettings(projectKey, storage));
+
+  if (!hasStatusChangedTo(event, settings.targetStatus)) {
     return { skipped: true };
   }
 
-  const issueKey = event?.issue?.key ?? null;
   if (!issueKey) {
     console.warn(
       JSON.stringify({
@@ -54,13 +61,17 @@ export async function handler(event, options = {}) {
     return { skipped: true, reason: 'Missing issue key' };
   }
 
-  const record = await assessAndApplyActions(issueKey, options);
+  const record = await assessAndApplyActions(issueKey, {
+    ...options,
+    settings,
+    lookbackDays: options.lookbackDays ?? settings.lookbackDays,
+  });
 
   console.log(
     JSON.stringify({
       event: 'release_risk_assessment',
       issueKey,
-      targetStatus: DEFAULT_TARGET_STATUS,
+      targetStatus: settings.targetStatus,
       status: record.status,
       ...(record.message ? { message: record.message } : {}),
       components: record.components,

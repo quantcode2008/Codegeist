@@ -3,7 +3,9 @@ import ForgeReconciler, {
   Box,
   EmptyState,
   Heading,
+  HelperMessage,
   Inline,
+  Label,
   Link,
   List,
   ListItem,
@@ -13,12 +15,14 @@ import ForgeReconciler, {
   Spinner,
   Stack,
   Text,
+  TextArea,
   useProductContext,
 } from '@forge/react';
 import { invoke, rovo } from '@forge/bridge';
 
 const ROVO_AGENT_KEY = 'release-risk-guardian-agent';
 const ROVO_AGENT_NAME = 'Release Risk Guardian';
+const MIN_JUSTIFICATION_LENGTH = 15;
 
 const LEVEL_APPEARANCE = {
   Low: 'success',
@@ -47,11 +51,28 @@ const IssuePanel = () => {
   const issueKey = productContext?.extension?.issue?.key ?? null;
 
   const [record, setRecord] = useState(null);
+  const [settings, setSettings] = useState({ blockThreshold: 70 });
+  const [override, setOverride] = useState(null);
+  const [isProjectAdmin, setIsProjectAdmin] = useState(false);
+
   const [loading, setLoading] = useState(true);
   const [recalculating, setRecalculating] = useState(false);
   const [openingRovo, setOpeningRovo] = useState(false);
   const [rovoMessage, setRovoMessage] = useState(null);
   const [error, setError] = useState(null);
+
+  const [justification, setJustification] = useState('');
+  const [submittingOverride, setSubmittingOverride] = useState(false);
+  const [overrideError, setOverrideError] = useState(null);
+
+  const applyPanelResponse = (response) => {
+    setRecord(response?.record ?? null);
+    if (response?.settings) {
+      setSettings(response.settings);
+    }
+    setOverride(response?.override ?? null);
+    setIsProjectAdmin(Boolean(response?.isProjectAdmin));
+  };
 
   const loadAssessment = useCallback(async () => {
     if (!issueKey) {
@@ -61,7 +82,7 @@ const IssuePanel = () => {
     setError(null);
     try {
       const response = await invoke('getAssessment');
-      setRecord(response?.record ?? null);
+      applyPanelResponse(response);
     } catch (err) {
       setError(err?.message || 'Failed to load release risk assessment.');
     } finally {
@@ -76,13 +97,29 @@ const IssuePanel = () => {
   const handleRecalculate = async () => {
     setRecalculating(true);
     setError(null);
+    setOverrideError(null);
     try {
       const response = await invoke('recalculateAssessment');
-      setRecord(response?.record ?? null);
+      applyPanelResponse(response);
+      setJustification('');
     } catch (err) {
       setError(err?.message || 'Failed to recalculate release risk.');
     } finally {
       setRecalculating(false);
+    }
+  };
+
+  const handleSubmitOverride = async () => {
+    setSubmittingOverride(true);
+    setOverrideError(null);
+    try {
+      const response = await invoke('submitOverride', { justification });
+      setOverride(response?.override ?? null);
+      setJustification('');
+    } catch (err) {
+      setOverrideError(err?.message || 'Failed to record override.');
+    } finally {
+      setSubmittingOverride(false);
     }
   };
 
@@ -162,7 +199,7 @@ const IssuePanel = () => {
           {rovoNotice}
           <EmptyState
             header="No release risk assessment yet"
-            description="Move this issue to Ready for Release or run an assessment now."
+            description="Move this issue to the configured target status or run an assessment now."
             primaryAction={
               <LoadingButton appearance="primary" isLoading={recalculating} onClick={handleRecalculate}>
                 Recalculate
@@ -203,6 +240,9 @@ const IssuePanel = () => {
 
   const assessment = record.assessment;
   const lozengeAppearance = LEVEL_APPEARANCE[assessment.level] || 'neutral';
+  const blockThreshold = settings?.blockThreshold ?? 70;
+  const isBlockedScore = assessment.score >= blockThreshold;
+  const trimmedJustificationLen = justification.trim().length;
   const componentsLabel =
     Array.isArray(record.components) && record.components.length > 0
       ? record.components.join(', ')
@@ -229,6 +269,27 @@ const IssuePanel = () => {
         </Inline>
 
         {rovoNotice}
+
+        {override ? (
+          <SectionMessage appearance="information" title="Release gate override active">
+            <Stack space="space.050">
+              <Text>
+                Approved by {override.displayName} at {formatTimestamp(override.overriddenAt)} (at
+                score {override.score}/100).
+              </Text>
+              <Text>Reason: {override.justification}</Text>
+              <Text>Running a new assessment will cancel this override.</Text>
+            </Stack>
+          </SectionMessage>
+        ) : isBlockedScore ? (
+          <SectionMessage appearance="warning" title="Release gate blocked">
+            <Text>
+              Score {assessment.score}/100 meets or exceeds the project block threshold (
+              {blockThreshold}). Gated workflow transitions will block unless risk is lowered or a
+              project administrator records an override.
+            </Text>
+          </SectionMessage>
+        ) : null}
 
         <Stack space="space.050">
           <Text>Components: {componentsLabel}</Text>
@@ -303,6 +364,42 @@ const IssuePanel = () => {
             <Text>No component lead or recent incident resolvers found.</Text>
           )}
         </Stack>
+
+        {isBlockedScore && !override && isProjectAdmin ? (
+          <Stack space="space.100">
+            <Heading size="xsmall">Project Admin Override</Heading>
+            <Label labelFor="rrg-override-justification">
+              Override justification (minimum {MIN_JUSTIFICATION_LENGTH} characters)
+            </Label>
+            <TextArea
+              id="rrg-override-justification"
+              name="justification"
+              minimumRows={2}
+              value={justification}
+              onChange={(e) => setJustification(e.target.value)}
+              placeholder="Explain why this release can proceed despite the risk score..."
+            />
+            <HelperMessage>
+              {trimmedJustificationLen}/{MIN_JUSTIFICATION_LENGTH} minimum characters. Any new
+              assessment cancels the override.
+            </HelperMessage>
+            {overrideError ? (
+              <SectionMessage appearance="error" title="Override failed">
+                <Text>{overrideError}</Text>
+              </SectionMessage>
+            ) : null}
+            <Inline>
+              <LoadingButton
+                appearance="warning"
+                isLoading={submittingOverride}
+                isDisabled={trimmedJustificationLen < MIN_JUSTIFICATION_LENGTH}
+                onClick={handleSubmitOverride}
+              >
+                Override Gate
+              </LoadingButton>
+            </Inline>
+          </Stack>
+        ) : null}
 
         {Array.isArray(record.actionWarnings) && record.actionWarnings.length > 0 ? (
           <SectionMessage appearance="warning" title="Action warnings">
