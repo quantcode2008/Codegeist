@@ -260,13 +260,14 @@ export async function handleGetPeopleContext(req, deps = {}) {
 
   let issueId = req?.context?.extension?.issue?.id ?? null;
   let fallbackAssignee = null;
+  let issueStatus = null;
   let fetchedProjectKey = null;
   let jiraAssigneeError = null;
 
   try {
     const issueRes = await fetchWithRetry(
       () =>
-        requestJiraAsUser(route`/rest/api/3/issue/${issueKey}?fields=assignee,project`, {
+        requestJiraAsUser(route`/rest/api/3/issue/${issueKey}?fields=assignee,project,status`, {
           method: 'GET',
           headers: { Accept: 'application/json' },
         }),
@@ -277,6 +278,7 @@ export async function handleGetPeopleContext(req, deps = {}) {
       const issueData = await issueRes.json();
       issueId = issueData?.id ?? issueId;
       fetchedProjectKey = issueData?.fields?.project?.key ?? null;
+      issueStatus = issueData?.fields?.status?.name ?? null;
       const rawAssignee = issueData?.fields?.assignee;
       if (rawAssignee?.accountId) {
         fallbackAssignee = {
@@ -310,6 +312,7 @@ export async function handleGetPeopleContext(req, deps = {}) {
   const peopleContext = await (deps.fetchPeopleContext ?? fetchPeopleContext)({
     issueWorkItemAri,
     fallbackAssignee,
+    issueStatus,
     jiraAssigneeError,
     sinceDuration: `P${lookbackDays}D`,
     requestTeamworkGraph,

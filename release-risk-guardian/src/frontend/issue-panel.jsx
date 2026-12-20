@@ -313,7 +313,7 @@ const IssuePanel = () => {
                 <ListItem key={goal.id}>
                   <Text>
                     {goal.name}
-                    {goal.status ? ` (${goal.status})` : ''}
+                    {goal.archived ? ' (Archived)' : ''}
                   </Text>
                 </ListItem>
               ))}

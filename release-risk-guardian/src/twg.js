@@ -20,31 +20,16 @@ export const DEFAULT_TWG_TIMEOUT_MS = 4500;
 export const DEFAULT_TWG_BASE_DELAY_MS = 200;
 export const DEFAULT_TWG_MAX_RETRIES = 2;
 
-export const QUERY_GET_ISSUE_SUMMARY = `
-  query rrguard_getIssueSummary($workItemId: ID!) {
-    jiraWorkItem(id: $workItemId) {
-      id
-      key
-      summary
-      status {
-        name
-      }
-      assignee {
-        id
-        name
-      }
-    }
-  }
-`;
-
 export const QUERY_GET_USER_TEAMS = `
   query rrguard_getUserTeams($userId: ID!, $first: Int!, $after: String) {
     atlassianUserInTeams(userId: $userId, first: $first, after: $after) {
       edges {
         node {
-          id
-          displayName
-          description
+          ... on AtlassianTeam {
+            id
+            displayName
+            description
+          }
         }
       }
       pageInfo {
@@ -60,11 +45,15 @@ export const QUERY_GET_ISSUE_COMMENTS = `
     jiraWorkItemComments(id: $workItemId, since: $since, first: $first, after: $after) {
       edges {
         node {
-          id
-          createdDate
-          author {
+          ... on JiraWorkItemComment {
             id
-            name
+            createdAt
+            author {
+              ... on AtlassianUser {
+                accountId
+                name
+              }
+            }
           }
         }
       }
@@ -84,9 +73,7 @@ export const QUERY_GET_ISSUE_GOALS = `
           ... on AtlassianGoal {
             id
             name
-            status {
-              name
-            }
+            archived
           }
         }
       }
@@ -298,10 +285,10 @@ export function summarizeRecentCommenters(commentNodes, limit = 10) {
   const byAuthor = new Map();
 
   for (const comment of commentNodes) {
-    const authorId = comment?.author?.id ?? null;
+    const authorId = comment?.author?.accountId ?? comment?.author?.id ?? null;
     const authorName = comment?.author?.name || 'Unknown user';
     const key = authorId || `name:${authorName}`;
-    const createdDate = comment?.createdDate ?? null;
+    const createdAt = comment?.createdAt ?? comment?.createdDate ?? null;
 
     const existing = byAuthor.get(key);
     if (!existing) {
@@ -309,15 +296,15 @@ export function summarizeRecentCommenters(commentNodes, limit = 10) {
         id: authorId,
         name: authorName,
         commentCount: 1,
-        lastCommentedAt: createdDate,
+        lastCommentedAt: createdAt,
       });
     } else {
       existing.commentCount += 1;
       if (
-        createdDate &&
-        (!existing.lastCommentedAt || createdDate > existing.lastCommentedAt)
+        createdAt &&
+        (!existing.lastCommentedAt || createdAt > existing.lastCommentedAt)
       ) {
-        existing.lastCommentedAt = createdDate;
+        existing.lastCommentedAt = createdAt;
       }
     }
   }
@@ -342,6 +329,7 @@ export function summarizeRecentCommenters(commentNodes, limit = 10) {
 export async function fetchPeopleContext({
   issueWorkItemAri,
   fallbackAssignee = null,
+  issueStatus = null,
   jiraAssigneeError = null,
   sinceDuration = 'P14D',
   requestTeamworkGraph,
@@ -357,22 +345,23 @@ export async function fetchPeopleContext({
     });
   }
 
+  const assignee = fallbackAssignee?.accountId
+    ? {
+        id: buildAtlassianUserAri(fallbackAssignee.accountId),
+        name: fallbackAssignee.displayName || 'Unknown user',
+      }
+    : null;
+
   if (!issueWorkItemAri) {
     const reason = 'Missing Jira issue ARI (cloudId or issueId unavailable)';
     missingSources.push(
-      { source: 'twgIssue', status: SOURCE_STATUS.UNAVAILABLE, reason },
       { source: 'teams', status: SOURCE_STATUS.UNAVAILABLE, reason },
       { source: 'recentCommenters', status: SOURCE_STATUS.UNAVAILABLE, reason },
       { source: 'linkedGoals', status: SOURCE_STATUS.UNAVAILABLE, reason },
     );
     return {
-      assignee: fallbackAssignee
-        ? {
-            id: buildAtlassianUserAri(fallbackAssignee.accountId),
-            name: fallbackAssignee.displayName || 'Unknown user',
-          }
-        : null,
-      issueStatus: null,
+      assignee,
+      issueStatus,
       teams: { status: SOURCE_STATUS.UNAVAILABLE, items: [], error: reason },
       recentCommenters: { status: SOURCE_STATUS.UNAVAILABLE, items: [], error: reason },
       linkedGoals: { status: SOURCE_STATUS.UNAVAILABLE, items: [], error: reason },
@@ -380,14 +369,19 @@ export async function fetchPeopleContext({
     };
   }
 
-  const [issueOutcome, commentsOutcome, goalsOutcome] = await Promise.allSettled([
-    executeTeamworkGraph({
-      query: QUERY_GET_ISSUE_SUMMARY,
-      variables: { workItemId: issueWorkItemAri },
-      operationName: 'rrguard_getIssueSummary',
-      requestTeamworkGraph,
-      ...retryOptions,
-    }),
+  const [teamsOutcome, commentsOutcome, goalsOutcome] = await Promise.allSettled([
+    assignee?.id
+      ? paginateTeamworkGraph({
+          query: QUERY_GET_USER_TEAMS,
+          variables: { userId: assignee.id },
+          operationName: 'rrguard_getUserTeams',
+          extractConnection: (data) => data?.atlassianUserInTeams,
+          requestTeamworkGraph,
+          retryOptions,
+        })
+      : !jiraAssigneeError
+        ? Promise.resolve([])
+        : Promise.reject(new Error(jiraAssigneeError)),
     paginateTeamworkGraph({
       query: QUERY_GET_ISSUE_COMMENTS,
       variables: { workItemId: issueWorkItemAri, since: sinceDuration },
@@ -406,69 +400,20 @@ export async function fetchPeopleContext({
     }),
   ]);
 
-  let twgIssue = null;
-  let twgIssueFound = false;
-  if (issueOutcome.status === 'fulfilled') {
-    twgIssue = issueOutcome.value?.jiraWorkItem ?? null;
-    twgIssueFound = Boolean(twgIssue);
-    if (!twgIssueFound) {
-      missingSources.push({
-        source: 'twgIssue',
-        status: SOURCE_STATUS.UNAVAILABLE,
-        reason: 'Jira work item not found in Teamwork Graph index',
-      });
-    }
-  } else {
-    missingSources.push({
-      source: 'twgIssue',
-      status: SOURCE_STATUS.UNAVAILABLE,
-      reason: issueOutcome.reason?.message || String(issueOutcome.reason),
-    });
-  }
-
-  const assignee = twgIssue?.assignee?.id
-    ? { id: twgIssue.assignee.id, name: twgIssue.assignee.name || 'Unknown user' }
-    : fallbackAssignee?.accountId
-      ? {
-          id: buildAtlassianUserAri(fallbackAssignee.accountId),
-          name: fallbackAssignee.displayName || 'Unknown user',
-        }
-      : null;
-
   let teams;
-  if (assignee?.id) {
-    try {
-      const teamNodes = await paginateTeamworkGraph({
-        query: QUERY_GET_USER_TEAMS,
-        variables: { userId: assignee.id },
-        operationName: 'rrguard_getUserTeams',
-        extractConnection: (data) => data?.atlassianUserInTeams,
-        requestTeamworkGraph,
-        retryOptions,
-      });
-      teams = {
-        status: SOURCE_STATUS.AVAILABLE,
-        items: teamNodes.slice(0, 10).map((t) => ({
-          id: t.id,
-          displayName: t.displayName || 'Unnamed team',
-          ...(t.description ? { description: String(t.description).slice(0, 140) } : {}),
-        })),
-      };
-    } catch (error) {
-      const reason = error?.message || String(error);
-      teams = { status: SOURCE_STATUS.UNAVAILABLE, items: [], error: reason };
-      missingSources.push({ source: 'teams', status: SOURCE_STATUS.UNAVAILABLE, reason });
-    }
-  } else if (twgIssueFound && !jiraAssigneeError) {
-    teams = { status: SOURCE_STATUS.AVAILABLE, items: [] };
+  if (teamsOutcome.status === 'fulfilled') {
+    teams = {
+      status: SOURCE_STATUS.AVAILABLE,
+      items: teamsOutcome.value.slice(0, 10).map((t) => ({
+        id: t.id,
+        displayName: t.displayName || 'Unnamed team',
+        ...(t.description ? { description: String(t.description).slice(0, 140) } : {}),
+      })),
+    };
   } else {
-    const reason =
-      jiraAssigneeError ||
-      (issueOutcome.status === 'fulfilled'
-        ? 'Could not verify assignee because issue was unavailable in Teamwork Graph'
-        : 'Could not determine assignee because issue lookup failed');
-    missingSources.push({ source: 'teams', status: SOURCE_STATUS.UNAVAILABLE, reason });
+    const reason = teamsOutcome.reason?.message || String(teamsOutcome.reason);
     teams = { status: SOURCE_STATUS.UNAVAILABLE, items: [], error: reason };
+    missingSources.push({ source: 'teams', status: SOURCE_STATUS.UNAVAILABLE, reason });
   }
 
   let recentCommenters;
@@ -497,7 +442,7 @@ export async function fetchPeopleContext({
         .map((g) => ({
           id: g.id,
           name: g.name || 'Unnamed goal',
-          ...(g.status?.name ? { status: g.status.name } : {}),
+          ...(typeof g.archived === 'boolean' ? { archived: g.archived } : {}),
         })),
     };
   } else {
@@ -512,7 +457,7 @@ export async function fetchPeopleContext({
 
   return {
     assignee,
-    issueStatus: twgIssue?.status?.name ?? null,
+    issueStatus,
     teams,
     recentCommenters,
     linkedGoals,

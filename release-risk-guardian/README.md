@@ -30,7 +30,7 @@ When those signals are checked manually (or skipped under deadline pressure), ri
 - **Jira Issue Panel & Teamwork Graph Resolver**: [src/frontend/issue-panel.jsx](src/frontend/issue-panel.jsx) + [src/jira-issue-panel.js](src/jira-issue-panel.js):
   - Enforces `BROWSE_PROJECTS` on reads (`getAssessment`, `getPeopleContext`), `ADD_COMMENTS` or `EDIT_ISSUES` on `Recalculate` (running interactive Jira/Confluence context reads as `api.asUser()`), and server-verified `ADMINISTER_PROJECTS` for overrides (`>= 15`-char justification).
   - Displays score, colored risk lozenge (or `Unavailable` / `(Partial)` indicators when sources fail), the `"Summary"` (`"Generated from rules"`) section, clickable reason issue links, unavailable data sources, suggested reviewers (never auto-assigned), active overrides, and a **People & Alignment Context** section.
-  - `getPeopleContext` calls [src/twg.js](src/twg.js) (`api.asUser().requestTeamworkGraph`, curated GraphQL operations `rrguard_getIssueSummary`, `rrguard_getUserTeams`, `rrguard_getIssueComments`, `rrguard_getIssueGoals`, `<= 25` rows per page, up to 4 pages, checking HTTP 200 GraphQL `errors`, using the project's configured `lookbackDays`) to render the assignee's teams, recent commenters, and linked goals — explicitly showing `"unavailable"` (never zero or safe) if any lookup fails.
+  - `getPeopleContext` reads issue `assignee`, `project`, and `status` via `api.asUser().requestJira` and calls [src/twg.js](src/twg.js) (`api.asUser().requestTeamworkGraph`, curated GraphQL operations `rrguard_getUserTeams`, `rrguard_getIssueComments`, `rrguard_getIssueGoals`, `<= 25` rows per page, up to 4 pages, checking HTTP 200 GraphQL `errors`, using the project's configured `lookbackDays`) to render the assignee's teams, recent commenters, and linked goals — explicitly showing `"unavailable"` (never zero or safe) if any lookup fails.
 - **Workflow Validator**: [src/validator.js](src/validator.js) (`jira:workflowValidator`) blocks a transition when the stored `score >= blockThreshold` (default `70`) unless a valid server-verified override matches the current assessment's `assessedAt` timestamp. Allows transitions with structured warnings when no assessment exists or when sources were unavailable.
 - **Project Settings Page**: [src/frontend/project-settings.jsx](src/frontend/project-settings.jsx) + [src/jira-project-settings.js](src/jira-project-settings.js) restrict access to project admins (`ADMINISTER_PROJECTS`) to configure target status, block threshold (`0–100`), look-back window (`1–90` days), checklist Task creation, and run a project-scoped read-only dry-run (**Test with issue key**).
 
@@ -116,13 +116,13 @@ Use a company-managed Jira project with the `Task`, `Bug`, and `Blocks` link typ
 
 ## Scopes
 
-All 10 permission scopes declared in [manifest.yml](manifest.yml) are documented in [SCOPES.md](SCOPES.md):
+All 9 permission scopes declared in [manifest.yml](manifest.yml) are documented in [SCOPES.md](SCOPES.md):
 
 - `read:jira-work` — verify permissions (`BROWSE_PROJECTS`, `ADD_COMMENTS`, `EDIT_ISSUES`, `ADMINISTER_PROJECTS`), read `/rest/api/3/myself`, read issues/components/links/assignee, read component leads, and run JQL searches.
 - `write:jira-work` — create/update the single assessment comment and create/link at most one checklist `Task`.
 - `search:confluence` — run CQL searches (`/wiki/rest/api/search`) to verify component runbooks.
 - `storage:app` — store latest assessments, capped history, comment/checklist IDs, trigger deduplication state, project settings, and admin overrides in `@forge/kvs`.
-- `read:graph:issue:jira`, `read:graph:issue-status:jira`, `read:graph:issue-comment:jira`, `read:graph:user:atlassian`, `read:graph:team:atlassian`, `read:graph:goal:atlassian` — curated Teamwork Graph GraphQL queries in [src/twg.js](src/twg.js), invoked from the `getPeopleContext` resolver in [src/jira-issue-panel.js](src/jira-issue-panel.js).
+- `read:graph:issue:jira`, `read:graph:issue-comment:jira`, `read:graph:user:atlassian`, `read:graph:team:atlassian`, `read:graph:goal:atlassian` — curated Teamwork Graph GraphQL queries in [src/twg.js](src/twg.js), invoked from the `getPeopleContext` resolver in [src/jira-issue-panel.js](src/jira-issue-panel.js).
 
 ---
 

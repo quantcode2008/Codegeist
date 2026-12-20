@@ -13,12 +13,9 @@
 ## Architecture
 
 - **Issue update trigger**: `avi:jira:updated:issue` with `ignoreSelf: true`. Act only when the issue status changes to the configured target status (default: `"Ready for Release"`).
-- **Deterministic scoring**: A pure, deterministic scorer computes a risk score from `0` to `100`. An LLM never changes the score.
-- **Rovo integration**:
-  - Backend functions **cannot** call a Rovo agent.
-  - The UI opens the Rovo agent using `rovo.open()` from `@forge/bridge`.
-  - The Rovo agent reads data through Forge actions.
+- **Deterministic scoring & rule summary**: A pure, deterministic scorer (`src/scorer.js`) computes a risk score from `0` to `100`, and a plain-code template builder (`src/summary.js`) produces the issue panel's `"Summary"` section labelled `"Generated from rules"`. No AI or LLM is used anywhere.
 - **Explicit exclusions**:
+  - No Rovo agent (`rovo:agent`, `action`, `rovo.open`)
   - No Compass
   - No Bitbucket
   - No external servers
@@ -32,7 +29,7 @@
   - Name every GraphQL operation like `rrguard_operationName`.
   - Request at most `25` rows per page and follow `hasNextPage`.
   - Always check for GraphQL `errors` in the response payload: an HTTP `200` response can still contain errors.
-  - Because Teamwork Graph calls run as a user (`asUser()`), call them only from resolvers and Rovo actions — **never** from the event trigger.
+  - Because Teamwork Graph calls run as a user (`asUser()`), call them only from the issue panel resolver (`getPeopleContext`) — **never** from the event trigger.
 - **Storage**: `@forge/kvs`
 - **UI**: Forge UI Kit (`@forge/react`)
 

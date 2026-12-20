@@ -9,7 +9,6 @@ import {
   paginateTeamworkGraph,
   QUERY_GET_ISSUE_COMMENTS,
   QUERY_GET_ISSUE_GOALS,
-  QUERY_GET_ISSUE_SUMMARY,
   QUERY_GET_USER_TEAMS,
   summarizeRecentCommenters,
 } from '../src/twg.js';
@@ -26,7 +25,6 @@ function makeGraphResponse(body, { ok = true, status = 200 } = {}) {
 describe('Teamwork Graph curated queries and ARI helpers', () => {
   test('all queries are curated GraphQL named rrguard_* with no raw Cypher', () => {
     const queries = [
-      QUERY_GET_ISSUE_SUMMARY,
       QUERY_GET_USER_TEAMS,
       QUERY_GET_ISSUE_COMMENTS,
       QUERY_GET_ISSUE_GOALS,
@@ -36,6 +34,11 @@ describe('Teamwork Graph curated queries and ARI helpers', () => {
       expect(q).toMatch(/query\s+rrguard_[A-Za-z0-9_]+/);
       expect(q).not.toMatch(/cypherQuery|customQuery|MATCH\s*\(/i);
     }
+    expect(QUERY_GET_ISSUE_COMMENTS).toContain('... on JiraWorkItemComment');
+    expect(QUERY_GET_ISSUE_COMMENTS).toContain('createdAt');
+    expect(QUERY_GET_USER_TEAMS).toContain('... on AtlassianTeam');
+    expect(QUERY_GET_ISSUE_GOALS).toContain('... on AtlassianGoal');
+    expect(QUERY_GET_ISSUE_GOALS).not.toContain('status {');
   });
 
   test('buildJiraIssueAri and buildAtlassianUserAri format ARIs properly', () => {
@@ -54,8 +57,8 @@ describe('executeTeamworkGraph', () => {
 
     await expect(
       executeTeamworkGraph({
-        query: QUERY_GET_ISSUE_SUMMARY,
-        variables: { workItemId: 'ari:1' },
+        query: QUERY_GET_USER_TEAMS,
+        variables: { userId: 'ari:1' },
         operationName: 'badName',
         requestTeamworkGraph,
       }),
@@ -99,9 +102,9 @@ describe('executeTeamworkGraph', () => {
       .mockResolvedValueOnce(makeGraphResponse({ data: { ok: true } }));
 
     const data = await executeTeamworkGraph({
-      query: QUERY_GET_ISSUE_SUMMARY,
-      variables: { workItemId: 'ari:1' },
-      operationName: 'rrguard_getIssueSummary',
+      query: QUERY_GET_ISSUE_GOALS,
+      variables: { workItemId: 'ari:1', first: 25, after: null },
+      operationName: 'rrguard_getIssueGoals',
       requestTeamworkGraph,
       baseDelayMs: 50,
       maxRetries: 2,
@@ -122,9 +125,9 @@ describe('executeTeamworkGraph', () => {
 
     await expect(
       executeTeamworkGraph({
-        query: QUERY_GET_ISSUE_SUMMARY,
-        variables: { workItemId: 'ari:1' },
-        operationName: 'rrguard_getIssueSummary',
+        query: QUERY_GET_ISSUE_GOALS,
+        variables: { workItemId: 'ari:1', first: 25, after: null },
+        operationName: 'rrguard_getIssueGoals',
         requestTeamworkGraph,
         sleep,
       }),
@@ -183,18 +186,6 @@ describe('paginateTeamworkGraph', () => {
 describe('fetchPeopleContext', () => {
   test('fetches assignee teams, deduplicated recent commenters, and linked goals', async () => {
     const requestTeamworkGraph = jest.fn(async (_query, _vars, operationName) => {
-      if (operationName === 'rrguard_getIssueSummary') {
-        return makeGraphResponse({
-          data: {
-            jiraWorkItem: {
-              id: 'ari:cloud:jira:c1:issue/10',
-              key: 'TEST-1',
-              status: { name: 'Ready for Release' },
-              assignee: { id: 'ari:cloud:identity::user/u1', name: 'Sam Dev' },
-            },
-          },
-        });
-      }
       if (operationName === 'rrguard_getIssueComments') {
         return makeGraphResponse({
           data: {
@@ -203,15 +194,15 @@ describe('fetchPeopleContext', () => {
                 {
                   node: {
                     id: 'c1',
-                    createdDate: '2026-12-16T10:00:00Z',
-                    author: { id: 'u2', name: 'Riley Reviewer' },
+                    createdAt: '2026-12-16T10:00:00Z',
+                    author: { accountId: 'u2', name: 'Riley Reviewer' },
                   },
                 },
                 {
                   node: {
                     id: 'c2',
-                    createdDate: '2026-12-17T12:00:00Z',
-                    author: { id: 'u2', name: 'Riley Reviewer' },
+                    createdAt: '2026-12-17T12:00:00Z',
+                    author: { accountId: 'u2', name: 'Riley Reviewer' },
                   },
                 },
               ],
@@ -229,7 +220,7 @@ describe('fetchPeopleContext', () => {
                   node: {
                     id: 'g1',
                     name: 'Q4 Zero-Downtime Releases',
-                    status: { name: 'On Track' },
+                    archived: false,
                   },
                 },
               ],
@@ -261,6 +252,8 @@ describe('fetchPeopleContext', () => {
 
     const result = await fetchPeopleContext({
       issueWorkItemAri: 'ari:cloud:jira:c1:issue/10',
+      fallbackAssignee: { accountId: 'u1', displayName: 'Sam Dev' },
+      issueStatus: 'Ready for Release',
       requestTeamworkGraph,
     });
 
@@ -286,24 +279,13 @@ describe('fetchPeopleContext', () => {
     });
     expect(result.linkedGoals).toEqual({
       status: SOURCE_STATUS.AVAILABLE,
-      items: [{ id: 'g1', name: 'Q4 Zero-Downtime Releases', status: 'On Track' }],
+      items: [{ id: 'g1', name: 'Q4 Zero-Downtime Releases', archived: false }],
     });
     expect(result.missingSources).toEqual([]);
   });
 
   test('marks failed TWG queries as unavailable without losing working sources', async () => {
     const requestTeamworkGraph = jest.fn(async (_query, _vars, operationName) => {
-      if (operationName === 'rrguard_getIssueSummary') {
-        return makeGraphResponse({
-          data: {
-            jiraWorkItem: {
-              id: 'ari:cloud:jira:c1:issue/10',
-              status: { name: 'Ready for Release' },
-              assignee: { id: 'ari:cloud:identity::user/u1', name: 'Sam Dev' },
-            },
-          },
-        });
-      }
       if (operationName === 'rrguard_getIssueComments') {
         return makeGraphResponse({ errors: [{ message: 'Comment graph disabled' }] });
       }
@@ -320,6 +302,7 @@ describe('fetchPeopleContext', () => {
 
     const result = await fetchPeopleContext({
       issueWorkItemAri: 'ari:cloud:jira:c1:issue/10',
+      fallbackAssignee: { accountId: 'u1', displayName: 'Sam Dev' },
       requestTeamworkGraph,
       retryOptions: { maxRetries: 0 },
     });
@@ -332,9 +315,9 @@ describe('fetchPeopleContext', () => {
 
   test('summarizeRecentCommenters orders by latest comment and deduplicates', () => {
     const summary = summarizeRecentCommenters([
-      { author: { id: 'a1', name: 'Alice' }, createdDate: '2026-12-10T00:00:00Z' },
-      { author: { id: 'a2', name: 'Bob' }, createdDate: '2026-12-12T00:00:00Z' },
-      { author: { id: 'a1', name: 'Alice' }, createdDate: '2026-12-15T00:00:00Z' },
+      { author: { accountId: 'a1', name: 'Alice' }, createdAt: '2026-12-10T00:00:00Z' },
+      { author: { accountId: 'a2', name: 'Bob' }, createdAt: '2026-12-12T00:00:00Z' },
+      { author: { accountId: 'a1', name: 'Alice' }, createdAt: '2026-12-15T00:00:00Z' },
     ]);
 
     expect(summary).toEqual([
@@ -343,11 +326,8 @@ describe('fetchPeopleContext', () => {
     ]);
   });
 
-  test('marks twgIssue and teams unavailable when jiraWorkItem returns null', async () => {
+  test('marks jiraAssignee and teams unavailable when Jira REST assignee fails and handles unassigned cleanly', async () => {
     const requestTeamworkGraph = jest.fn(async (_query, _vars, operationName) => {
-      if (operationName === 'rrguard_getIssueSummary') {
-        return makeGraphResponse({ data: { jiraWorkItem: null } });
-      }
       if (operationName === 'rrguard_getIssueComments') {
         return makeGraphResponse({
           data: { jiraWorkItemComments: { edges: [], pageInfo: { hasNextPage: false } } },
@@ -361,14 +341,25 @@ describe('fetchPeopleContext', () => {
       throw new Error(`Unexpected operation ${operationName}`);
     });
 
-    const result = await fetchPeopleContext({
+    const failed = await fetchPeopleContext({
       issueWorkItemAri: 'ari:cloud:jira:c1:issue/99',
+      jiraAssigneeError: 'Jira issue lookup failed (HTTP 500)',
       requestTeamworkGraph,
       retryOptions: { maxRetries: 0 },
     });
 
-    expect(result.teams.status).toBe(SOURCE_STATUS.UNAVAILABLE);
-    expect(result.missingSources.map((m) => m.source)).toEqual(['twgIssue', 'teams']);
+    expect(failed.teams.status).toBe(SOURCE_STATUS.UNAVAILABLE);
+    expect(failed.missingSources.map((m) => m.source)).toEqual(['jiraAssignee', 'teams']);
+
+    const unassigned = await fetchPeopleContext({
+      issueWorkItemAri: 'ari:cloud:jira:c1:issue/100',
+      fallbackAssignee: null,
+      jiraAssigneeError: null,
+      requestTeamworkGraph,
+      retryOptions: { maxRetries: 0 },
+    });
+    expect(unassigned.teams).toEqual({ status: SOURCE_STATUS.AVAILABLE, items: [] });
+    expect(unassigned.missingSources).toEqual([]);
   });
 
   test('extractCloudId resolves cloudId from direct field, installation contexts, or installContext ARI', () => {

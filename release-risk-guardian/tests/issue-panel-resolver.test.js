@@ -295,24 +295,13 @@ describe('issue panel resolvers', () => {
           id: '10077',
           fields: {
             project: { key: 'TEST' },
+            status: { name: 'Ready for Release' },
             assignee: { accountId: 'acc-9', displayName: 'Jordan Owner' },
           },
         }),
       );
 
     const requestTeamworkGraph = jest.fn(async (_query, vars, operationName) => {
-      if (operationName === 'rrguard_getIssueSummary') {
-        expect(vars.workItemId).toBe('ari:cloud:jira:cloud-1:issue/10077');
-        return makeJsonResponse({
-          data: {
-            jiraWorkItem: {
-              id: vars.workItemId,
-              status: { name: 'Ready for Release' },
-              assignee: { id: 'ari:cloud:identity::user/acc-9', name: 'Jordan Owner' },
-            },
-          },
-        });
-      }
       if (operationName === 'rrguard_getUserTeams') {
         return makeJsonResponse({
           data: {
@@ -332,8 +321,8 @@ describe('issue panel resolvers', () => {
                 {
                   node: {
                     id: 'c-1',
-                    createdDate: '2026-12-18T10:00:00Z',
-                    author: { id: 'u-2', name: 'Alex QA' },
+                    createdAt: '2026-12-18T10:00:00Z',
+                    author: { accountId: 'u-2', name: 'Alex QA' },
                   },
                 },
               ],
@@ -351,7 +340,7 @@ describe('issue panel resolvers', () => {
                   node: {
                     id: 'g-1',
                     name: 'Zero Downtime Releases',
-                    status: { name: 'On Track' },
+                    archived: false,
                   },
                 },
               ],
@@ -394,7 +383,7 @@ describe('issue panel resolvers', () => {
       },
       linkedGoals: {
         status: SOURCE_STATUS.AVAILABLE,
-        items: [{ id: 'g-1', name: 'Zero Downtime Releases', status: 'On Track' }],
+        items: [{ id: 'g-1', name: 'Zero Downtime Releases', archived: false }],
       },
       missingSources: [],
     });
@@ -429,7 +418,7 @@ describe('issue panel resolvers', () => {
     expect(res.recentCommenters.status).toBe(SOURCE_STATUS.UNAVAILABLE);
     expect(res.linkedGoals.status).toBe(SOURCE_STATUS.UNAVAILABLE);
     expect(res.missingSources.map((m) => m.source)).toEqual(
-      expect.arrayContaining(['twgIssue', 'teams', 'recentCommenters', 'linkedGoals']),
+      expect.arrayContaining(['teams', 'recentCommenters', 'linkedGoals']),
     );
   });
 });
