@@ -112,6 +112,33 @@ export function buildJiraIssueAri(cloudId, issueId) {
   return `ari:cloud:jira:${cloudId}:issue/${issueId}`;
 }
 
+/**
+ * Extracts the Atlassian site cloudId from a Forge resolver or function execution context.
+ *
+ * @param {Object|null|undefined} context
+ * @returns {string|null}
+ */
+export function extractCloudId(context) {
+  if (typeof context?.cloudId === 'string' && context.cloudId.trim()) {
+    return context.cloudId.trim();
+  }
+
+  const fromContexts = context?.installation?.contexts?.[0]?.cloudId;
+  if (typeof fromContexts === 'string' && fromContexts.trim()) {
+    return fromContexts.trim();
+  }
+
+  const installContext = context?.installContext;
+  if (typeof installContext === 'string' && installContext.includes('/')) {
+    const candidate = installContext.split('/').pop()?.trim();
+    if (candidate) {
+      return candidate;
+    }
+  }
+
+  return null;
+}
+
 export function buildAtlassianUserAri(accountIdOrAri) {
   if (!accountIdOrAri || typeof accountIdOrAri !== 'string') {
     return null;

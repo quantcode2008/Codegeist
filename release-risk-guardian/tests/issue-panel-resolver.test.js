@@ -3,10 +3,12 @@ import { getLatestStorageKey } from '../src/context.js';
 import {
   assertUserCanViewIssue,
   handleGetAssessment,
+  handleGetPeopleContext,
   handleRecalculateAssessment,
   handleSubmitOverride,
 } from '../src/jira-issue-panel.js';
-import { DEFAULT_PROJECT_SETTINGS } from '../src/settings.js';
+import { getProjectSettingsStorageKey, DEFAULT_PROJECT_SETTINGS } from '../src/settings.js';
+import { SOURCE_STATUS } from '../src/types.js';
 
 function makeJsonResponse(body, { ok = true, status = 200 } = {}) {
   return {
@@ -249,5 +251,185 @@ describe('issue panel resolvers', () => {
     expect(res.issueKey).toBe('TEST-5');
     expect(res.override.displayName).toBe('Admin User');
     expect(res.override.score).toBe(80);
+  });
+
+  test('handleGetPeopleContext rejects users without BROWSE_PROJECTS permission', async () => {
+    const requestJiraAsUser = jest.fn().mockResolvedValueOnce(
+      makeJsonResponse({
+        permissions: { BROWSE_PROJECTS: { havePermission: false } },
+      }),
+    );
+    const requestTeamworkGraph = jest.fn();
+
+    await expect(
+      handleGetPeopleContext(
+        {
+          context: {
+            cloudId: 'cloud-1',
+            extension: { issue: { key: 'TEST-6' } },
+          },
+        },
+        { requestJiraAsUser, requestTeamworkGraph },
+      ),
+    ).rejects.toThrow(/Forbidden/);
+    expect(requestTeamworkGraph).not.toHaveBeenCalled();
+  });
+
+  test('handleGetPeopleContext queries Teamwork Graph as current user with configured lookbackDays', async () => {
+    const storage = createMemoryStorage({
+      [getProjectSettingsStorageKey('TEST')]: {
+        targetStatus: 'Ready for Release',
+        blockThreshold: 70,
+        lookbackDays: 21,
+        createChecklistTask: true,
+      },
+    });
+
+    const requestJiraAsUser = jest
+      .fn()
+      .mockResolvedValueOnce(
+        makeJsonResponse({ permissions: { BROWSE_PROJECTS: { havePermission: true } } }),
+      )
+      .mockResolvedValueOnce(
+        makeJsonResponse({
+          id: '10077',
+          fields: {
+            project: { key: 'TEST' },
+            assignee: { accountId: 'acc-9', displayName: 'Jordan Owner' },
+          },
+        }),
+      );
+
+    const requestTeamworkGraph = jest.fn(async (_query, vars, operationName) => {
+      if (operationName === 'rrguard_getIssueSummary') {
+        expect(vars.workItemId).toBe('ari:cloud:jira:cloud-1:issue/10077');
+        return makeJsonResponse({
+          data: {
+            jiraWorkItem: {
+              id: vars.workItemId,
+              status: { name: 'Ready for Release' },
+              assignee: { id: 'ari:cloud:identity::user/acc-9', name: 'Jordan Owner' },
+            },
+          },
+        });
+      }
+      if (operationName === 'rrguard_getUserTeams') {
+        return makeJsonResponse({
+          data: {
+            atlassianUserInTeams: {
+              edges: [{ node: { id: 'team-1', displayName: 'Platform Core' } }],
+              pageInfo: { hasNextPage: false },
+            },
+          },
+        });
+      }
+      if (operationName === 'rrguard_getIssueComments') {
+        expect(vars.since).toBe('P21D');
+        return makeJsonResponse({
+          data: {
+            jiraWorkItemComments: {
+              edges: [
+                {
+                  node: {
+                    id: 'c-1',
+                    createdDate: '2026-12-18T10:00:00Z',
+                    author: { id: 'u-2', name: 'Alex QA' },
+                  },
+                },
+              ],
+              pageInfo: { hasNextPage: false },
+            },
+          },
+        });
+      }
+      if (operationName === 'rrguard_getIssueGoals') {
+        return makeJsonResponse({
+          data: {
+            jiraWorkItemGoals: {
+              edges: [
+                {
+                  node: {
+                    id: 'g-1',
+                    name: 'Zero Downtime Releases',
+                    status: { name: 'On Track' },
+                  },
+                },
+              ],
+              pageInfo: { hasNextPage: false },
+            },
+          },
+        });
+      }
+      throw new Error(`Unexpected TWG op: ${operationName}`);
+    });
+
+    const res = await handleGetPeopleContext(
+      {
+        context: {
+          cloudId: 'cloud-1',
+          extension: { issue: { key: 'TEST-77' }, project: { key: 'TEST' } },
+        },
+      },
+      { requestJiraAsUser, requestTeamworkGraph, storage },
+    );
+
+    expect(res).toEqual({
+      issueKey: 'TEST-77',
+      issueStatus: 'Ready for Release',
+      assignee: { id: 'ari:cloud:identity::user/acc-9', name: 'Jordan Owner' },
+      teams: {
+        status: SOURCE_STATUS.AVAILABLE,
+        items: [{ id: 'team-1', displayName: 'Platform Core' }],
+      },
+      recentCommenters: {
+        status: SOURCE_STATUS.AVAILABLE,
+        items: [
+          {
+            id: 'u-2',
+            name: 'Alex QA',
+            commentCount: 1,
+            lastCommentedAt: '2026-12-18T10:00:00Z',
+          },
+        ],
+      },
+      linkedGoals: {
+        status: SOURCE_STATUS.AVAILABLE,
+        items: [{ id: 'g-1', name: 'Zero Downtime Releases', status: 'On Track' }],
+      },
+      missingSources: [],
+    });
+  });
+
+  test('handleGetPeopleContext marks unavailable sources honestly when Jira assignee and TWG fail', async () => {
+    const storage = createMemoryStorage();
+    const requestJiraAsUser = jest
+      .fn()
+      .mockResolvedValueOnce(
+        makeJsonResponse({ permissions: { BROWSE_PROJECTS: { havePermission: true } } }),
+      )
+      .mockResolvedValueOnce(makeJsonResponse('Internal Server Error', { ok: false, status: 500 }));
+    const requestTeamworkGraph = jest.fn();
+
+    const res = await handleGetPeopleContext(
+      {
+        context: {
+          cloudId: 'cloud-1',
+          extension: { issue: { key: 'TEST-78' }, project: { key: 'TEST' } },
+        },
+      },
+      {
+        requestJiraAsUser,
+        requestTeamworkGraph,
+        storage,
+        retryOptions: { maxRetries: 0 },
+      },
+    );
+
+    expect(res.teams.status).toBe(SOURCE_STATUS.UNAVAILABLE);
+    expect(res.recentCommenters.status).toBe(SOURCE_STATUS.UNAVAILABLE);
+    expect(res.linkedGoals.status).toBe(SOURCE_STATUS.UNAVAILABLE);
+    expect(res.missingSources.map((m) => m.source)).toEqual(
+      expect.arrayContaining(['twgIssue', 'teams', 'recentCommenters', 'linkedGoals']),
+    );
   });
 });

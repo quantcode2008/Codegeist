@@ -3,6 +3,7 @@ import {
   buildAtlassianUserAri,
   buildJiraIssueAri,
   executeTeamworkGraph,
+  extractCloudId,
   fetchPeopleContext,
   MAX_TWG_PAGE_SIZE,
   paginateTeamworkGraph,
@@ -368,5 +369,14 @@ describe('fetchPeopleContext', () => {
 
     expect(result.teams.status).toBe(SOURCE_STATUS.UNAVAILABLE);
     expect(result.missingSources.map((m) => m.source)).toEqual(['twgIssue', 'teams']);
+  });
+
+  test('extractCloudId resolves cloudId from direct field, installation contexts, or installContext ARI', () => {
+    expect(extractCloudId({ cloudId: 'direct-cloud' })).toBe('direct-cloud');
+    expect(extractCloudId({ installation: { contexts: [{ cloudId: 'ctx-cloud' }] } })).toBe(
+      'ctx-cloud',
+    );
+    expect(extractCloudId({ installContext: 'ari:cloud:jira::site/ari-cloud' })).toBe('ari-cloud');
+    expect(extractCloudId({})).toBeNull();
   });
 });

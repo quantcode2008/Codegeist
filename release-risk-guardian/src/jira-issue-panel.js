@@ -14,7 +14,8 @@ import {
   saveIssueOverride,
 } from './overrides.js';
 import { deriveProjectKeyFromIssueKey, getProjectSettings } from './settings.js';
-import { MIN_OVERRIDE_JUSTIFICATION_LENGTH } from './types.js';
+import { buildJiraIssueAri, extractCloudId, fetchPeopleContext } from './twg.js';
+import { DEFAULT_LOOKBACK_DAYS, MIN_OVERRIDE_JUSTIFICATION_LENGTH } from './types.js';
 
 /**
  * Verifies that the current Jira user has `BROWSE_PROJECTS` permission on `issueKey`.
@@ -238,11 +239,100 @@ export async function handleSubmitOverride(req, deps = {}) {
   };
 }
 
+/**
+ * Resolver implementation for fetching Teamwork Graph people, team, commenter, and goal context
+ * strictly as the current Jira user (`api.asUser().requestTeamworkGraph`).
+ * Never runs from triggers and treats missing/failed lookups as "unavailable".
+ *
+ * @param {Object} req
+ * @param {Object} [deps]
+ * @returns {Promise<Object>}
+ */
+export async function handleGetPeopleContext(req, deps = {}) {
+  const issueKey = req?.context?.extension?.issue?.key;
+  const storage = deps.storage ?? kvs;
+  const requestJiraAsUser =
+    deps.requestJiraAsUser ?? ((...args) => api.asUser().requestJira(...args));
+  const requestTeamworkGraph =
+    deps.requestTeamworkGraph ?? ((...args) => api.asUser().requestTeamworkGraph(...args));
+
+  await assertUserCanViewIssue(issueKey, requestJiraAsUser);
+
+  let issueId = req?.context?.extension?.issue?.id ?? null;
+  let fallbackAssignee = null;
+  let fetchedProjectKey = null;
+  let jiraAssigneeError = null;
+
+  try {
+    const issueRes = await fetchWithRetry(
+      () =>
+        requestJiraAsUser(route`/rest/api/3/issue/${issueKey}?fields=assignee,project`, {
+          method: 'GET',
+          headers: { Accept: 'application/json' },
+        }),
+      { label: `Jira issue assignee (${issueKey})`, ...deps.retryOptions },
+    );
+
+    if (issueRes.ok) {
+      const issueData = await issueRes.json();
+      issueId = issueData?.id ?? issueId;
+      fetchedProjectKey = issueData?.fields?.project?.key ?? null;
+      const rawAssignee = issueData?.fields?.assignee;
+      if (rawAssignee?.accountId) {
+        fallbackAssignee = {
+          accountId: rawAssignee.accountId,
+          displayName: rawAssignee.displayName || 'Unknown user',
+        };
+      }
+    } else {
+      jiraAssigneeError = `Jira issue lookup failed (HTTP ${issueRes.status})`;
+    }
+  } catch (error) {
+    jiraAssigneeError = error?.message || String(error);
+  }
+
+  const projectKey =
+    fetchedProjectKey ??
+    req?.context?.extension?.project?.key ??
+    deriveProjectKeyFromIssueKey(issueKey);
+
+  let lookbackDays = DEFAULT_LOOKBACK_DAYS;
+  try {
+    const settings = await getProjectSettings(projectKey, storage);
+    lookbackDays = settings.lookbackDays;
+  } catch {
+    lookbackDays = DEFAULT_LOOKBACK_DAYS;
+  }
+
+  const cloudId = extractCloudId(req?.context);
+  const issueWorkItemAri = buildJiraIssueAri(cloudId, issueId);
+
+  const peopleContext = await (deps.fetchPeopleContext ?? fetchPeopleContext)({
+    issueWorkItemAri,
+    fallbackAssignee,
+    jiraAssigneeError,
+    sinceDuration: `P${lookbackDays}D`,
+    requestTeamworkGraph,
+    retryOptions: deps.retryOptions,
+  });
+
+  return {
+    issueKey,
+    issueStatus: peopleContext.issueStatus,
+    assignee: peopleContext.assignee,
+    teams: peopleContext.teams,
+    recentCommenters: peopleContext.recentCommenters,
+    linkedGoals: peopleContext.linkedGoals,
+    missingSources: peopleContext.missingSources,
+  };
+}
+
 const ResolverClass = typeof Resolver === 'function' ? Resolver : Resolver?.default;
 const resolver = new ResolverClass();
 
 resolver.define('getAssessment', (req) => handleGetAssessment(req));
 resolver.define('recalculateAssessment', (req) => handleRecalculateAssessment(req));
 resolver.define('submitOverride', (req) => handleSubmitOverride(req));
+resolver.define('getPeopleContext', (req) => handleGetPeopleContext(req));
 
 export const handler = resolver.getDefinitions();

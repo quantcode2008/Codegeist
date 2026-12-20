@@ -14,20 +14,20 @@ import ForgeReconciler, {
   SectionMessage,
   Spinner,
   Stack,
+  Strong,
   Text,
   TextArea,
   useProductContext,
 } from '@forge/react';
-import { invoke, rovo } from '@forge/bridge';
+import { invoke } from '@forge/bridge';
+import { buildRuleBasedSummary } from '../summary.js';
 import {
   areAllSignalsUnavailable,
   DEFAULT_BLOCK_THRESHOLD,
   formatSignalLabel,
   MIN_OVERRIDE_JUSTIFICATION_LENGTH,
+  SOURCE_STATUS,
 } from '../types.js';
-
-const ROVO_AGENT_KEY = 'release-risk-guardian-agent';
-const ROVO_AGENT_NAME = 'Release Risk Guardian';
 
 const LEVEL_APPEARANCE = {
   Low: 'success',
@@ -65,9 +65,11 @@ const IssuePanel = () => {
 
   const [loading, setLoading] = useState(true);
   const [recalculating, setRecalculating] = useState(false);
-  const [openingRovo, setOpeningRovo] = useState(false);
-  const [rovoMessage, setRovoMessage] = useState(null);
   const [error, setError] = useState(null);
+
+  const [peopleContext, setPeopleContext] = useState(null);
+  const [peopleLoading, setPeopleLoading] = useState(true);
+  const [peopleError, setPeopleError] = useState(null);
 
   const [justification, setJustification] = useState('');
   const [submittingOverride, setSubmittingOverride] = useState(false);
@@ -84,6 +86,23 @@ const IssuePanel = () => {
       setMinJustificationLength(response.minJustificationLength);
     }
   };
+
+  const loadPeopleContext = useCallback(async () => {
+    if (!issueKey) {
+      return;
+    }
+    setPeopleLoading(true);
+    setPeopleError(null);
+    try {
+      const response = await invoke('getPeopleContext');
+      setPeopleContext(response ?? null);
+    } catch (err) {
+      setPeopleContext(null);
+      setPeopleError(err?.message || 'People context is unavailable right now.');
+    } finally {
+      setPeopleLoading(false);
+    }
+  }, [issueKey]);
 
   const loadAssessment = useCallback(async () => {
     if (!issueKey) {
@@ -103,7 +122,8 @@ const IssuePanel = () => {
 
   useEffect(() => {
     loadAssessment();
-  }, [loadAssessment]);
+    loadPeopleContext();
+  }, [loadAssessment, loadPeopleContext]);
 
   const handleRecalculate = async () => {
     setRecalculating(true);
@@ -113,6 +133,7 @@ const IssuePanel = () => {
       const response = await invoke('recalculateAssessment');
       applyPanelResponse(response);
       setJustification('');
+      loadPeopleContext();
     } catch (err) {
       setError(err?.message || 'Failed to recalculate release risk.');
     } finally {
@@ -134,43 +155,193 @@ const IssuePanel = () => {
     }
   };
 
-  const handleExplainWithRovo = async () => {
-    if (!issueKey) {
-      return;
+  const renderSummarySection = (targetRecord) => {
+    const summary = buildRuleBasedSummary(targetRecord);
+    if (!summary) {
+      return null;
     }
-    setOpeningRovo(true);
-    setRovoMessage(null);
-    try {
-      const isEnabled =
-        typeof rovo?.isEnabled === 'function' ? await rovo.isEnabled() : true;
-      if (!isEnabled) {
-        setRovoMessage(
-          'Rovo is not enabled for Jira on this site. Ask your organization or site administrator to enable Rovo for Jira in Atlassian Administration (AI and Rovo -> Access) and assign Rovo access to your account.',
-        );
-        return;
-      }
-
-      await rovo.open({
-        type: 'forge',
-        agentKey: ROVO_AGENT_KEY,
-        agentName: ROVO_AGENT_NAME,
-        prompt: `Explain the release risk assessment, team/goal context, and next actions for ${issueKey}.`,
-      });
-    } catch (err) {
-      const detail = err?.message ? ` (${err.message})` : '';
-      setRovoMessage(
-        `Could not open Rovo Chat right now${detail}. Try opening Release Risk Guardian directly from Jira's Rovo agent menu.`,
-      );
-    } finally {
-      setOpeningRovo(false);
-    }
+    return (
+      <Stack space="space.100">
+        <Inline space="space.100" alignBlock="center" shouldWrap>
+          <Heading size="xsmall">Summary</Heading>
+          <Lozenge appearance="default">{summary.label}</Lozenge>
+        </Inline>
+        <Text>{summary.headline}</Text>
+        <List type="unordered">
+          {summary.reasonLines.map((line, idx) => (
+            <ListItem key={`sum-reason-${idx}`}>
+              <Text>{line}</Text>
+            </ListItem>
+          ))}
+        </List>
+        <Text>
+          <Strong>Next actions:</Strong>
+        </Text>
+        <List type="unordered">
+          {summary.nextActions.map((action, idx) => (
+            <ListItem key={`sum-action-${idx}`}>
+              <Text>{action}</Text>
+            </ListItem>
+          ))}
+        </List>
+      </Stack>
+    );
   };
 
-  const rovoNotice = rovoMessage ? (
-    <SectionMessage appearance="information" title="Rovo unavailable">
-      <Text>{rovoMessage}</Text>
-    </SectionMessage>
-  ) : null;
+  const renderPeopleContextSection = () => {
+    if (peopleLoading) {
+      return (
+        <Stack space="space.075">
+          <Heading size="xsmall">People &amp; Alignment Context (Teamwork Graph)</Heading>
+          <Inline space="space.100" alignBlock="center">
+            <Spinner size="small" label="Loading Teamwork Graph people context" />
+            <Text>Loading people context...</Text>
+          </Inline>
+        </Stack>
+      );
+    }
+
+    if (peopleError || !peopleContext) {
+      return (
+        <Stack space="space.100">
+          <Heading size="xsmall">People &amp; Alignment Context (Teamwork Graph)</Heading>
+          <SectionMessage appearance="warning" title="People context unavailable">
+            <Text>
+              {peopleError || 'Teamwork Graph data is unavailable.'} Unavailable sources are not
+              treated as zero risk.
+            </Text>
+          </SectionMessage>
+          <Inline>
+            <LoadingButton appearance="default" isLoading={peopleLoading} onClick={loadPeopleContext}>
+              Retry People Context
+            </LoadingButton>
+          </Inline>
+        </Stack>
+      );
+    }
+
+    const twgMissing = Array.isArray(peopleContext.missingSources)
+      ? peopleContext.missingSources
+      : [];
+    const assigneeFailed = twgMissing.some(
+      (m) => m.source === 'twgIssue' || m.source === 'jiraAssignee',
+    );
+    const assigneeLabel = peopleContext.assignee?.name
+      ? peopleContext.assignee.name
+      : assigneeFailed
+        ? 'unavailable'
+        : 'Unassigned';
+
+    const teamsSource = peopleContext.teams;
+    const commentersSource = peopleContext.recentCommenters;
+    const goalsSource = peopleContext.linkedGoals;
+
+    return (
+      <Stack space="space.100">
+        <Inline spread="space-between" alignBlock="center">
+          <Heading size="xsmall">People &amp; Alignment Context (Teamwork Graph)</Heading>
+          <LoadingButton appearance="subtle" isLoading={peopleLoading} onClick={loadPeopleContext}>
+            Refresh
+          </LoadingButton>
+        </Inline>
+
+        <Text>
+          <Strong>Assignee:</Strong> {assigneeLabel}
+        </Text>
+
+        <Stack space="space.050">
+          <Text>
+            <Strong>Assignee&apos;s Teams:</Strong>
+          </Text>
+          {teamsSource?.status !== SOURCE_STATUS.AVAILABLE ? (
+            <Text>
+              unavailable{teamsSource?.error ? ` (${teamsSource.error})` : ''}
+            </Text>
+          ) : teamsSource.items.length === 0 ? (
+            <Text>No teams found.</Text>
+          ) : (
+            <List type="unordered">
+              {teamsSource.items.map((team) => (
+                <ListItem key={team.id}>
+                  <Text>
+                    {team.displayName}
+                    {team.description ? ` — ${team.description}` : ''}
+                  </Text>
+                </ListItem>
+              ))}
+            </List>
+          )}
+        </Stack>
+
+        <Stack space="space.050">
+          <Text>
+            <Strong>Recent Commenters:</Strong>
+          </Text>
+          {commentersSource?.status !== SOURCE_STATUS.AVAILABLE ? (
+            <Text>
+              unavailable{commentersSource?.error ? ` (${commentersSource.error})` : ''}
+            </Text>
+          ) : commentersSource.items.length === 0 ? (
+            <Text>No recent comments in the look-back window.</Text>
+          ) : (
+            <List type="unordered">
+              {commentersSource.items.map((commenter, idx) => (
+                <ListItem key={commenter.id || `commenter-${idx}`}>
+                  <Text>
+                    {commenter.name} ({commenter.commentCount} comment
+                    {commenter.commentCount === 1 ? '' : 's'})
+                  </Text>
+                </ListItem>
+              ))}
+            </List>
+          )}
+        </Stack>
+
+        <Stack space="space.050">
+          <Text>
+            <Strong>Linked Goals:</Strong>
+          </Text>
+          {goalsSource?.status !== SOURCE_STATUS.AVAILABLE ? (
+            <Text>
+              unavailable{goalsSource?.error ? ` (${goalsSource.error})` : ''}
+            </Text>
+          ) : goalsSource.items.length === 0 ? (
+            <Text>No linked goals.</Text>
+          ) : (
+            <List type="unordered">
+              {goalsSource.items.map((goal) => (
+                <ListItem key={goal.id}>
+                  <Text>
+                    {goal.name}
+                    {goal.status ? ` (${goal.status})` : ''}
+                  </Text>
+                </ListItem>
+              ))}
+            </List>
+          )}
+        </Stack>
+
+        {twgMissing.length > 0 ? (
+          <SectionMessage appearance="warning" title="Unavailable people context sources">
+            <Text>
+              These Teamwork Graph sources returned unavailable and are not treated as empty or zero
+              risk:
+            </Text>
+            <List type="unordered">
+              {twgMissing.map((m) => (
+                <ListItem key={`twg-miss-${m.source}`}>
+                  <Text>
+                    {formatSignalLabel(m.source)}: {m.status}
+                    {m.reason ? ` (${m.reason})` : ''}
+                  </Text>
+                </ListItem>
+              ))}
+            </List>
+          </SectionMessage>
+        ) : null}
+      </Stack>
+    );
+  };
 
   if (!productContext || loading) {
     return (
@@ -190,13 +361,9 @@ const IssuePanel = () => {
           <SectionMessage appearance="error" title="Could not load assessment">
             <Text>{error}</Text>
           </SectionMessage>
-          {rovoNotice}
           <Inline space="space.100">
             <LoadingButton appearance="primary" isLoading={loading} onClick={loadAssessment}>
               Retry
-            </LoadingButton>
-            <LoadingButton appearance="default" isLoading={openingRovo} onClick={handleExplainWithRovo}>
-              Explain with Rovo
             </LoadingButton>
           </Inline>
         </Stack>
@@ -207,8 +374,7 @@ const IssuePanel = () => {
   if (!record) {
     return (
       <Box padding="space.150">
-        <Stack space="space.150">
-          {rovoNotice}
+        <Stack space="space.200">
           <EmptyState
             header="No release risk assessment yet"
             description="Move this issue to the configured target status or run an assessment now."
@@ -217,12 +383,8 @@ const IssuePanel = () => {
                 Run Assessment
               </LoadingButton>
             }
-            secondaryAction={
-              <LoadingButton appearance="default" isLoading={openingRovo} onClick={handleExplainWithRovo}>
-                Explain with Rovo
-              </LoadingButton>
-            }
           />
+          {renderPeopleContextSection()}
         </Stack>
       </Box>
     );
@@ -231,20 +393,18 @@ const IssuePanel = () => {
   if (record.status === 'cannot_assess') {
     return (
       <Box padding="space.150">
-        <Stack space="space.150">
+        <Stack space="space.200">
           <SectionMessage appearance="warning" title="Cannot assess release risk">
             <Text>{record.message || 'cannot assess: no component'}</Text>
           </SectionMessage>
-          {rovoNotice}
           <Text>Last run: {formatTimestamp(record.assessedAt)}</Text>
           <Inline space="space.100">
             <LoadingButton appearance="primary" isLoading={recalculating} onClick={handleRecalculate}>
               Recalculate
             </LoadingButton>
-            <LoadingButton appearance="default" isLoading={openingRovo} onClick={handleExplainWithRovo}>
-              Explain with Rovo
-            </LoadingButton>
           </Inline>
+          {renderSummarySection(record)}
+          {renderPeopleContextSection()}
         </Stack>
       </Box>
     );
@@ -286,16 +446,11 @@ const IssuePanel = () => {
             </Lozenge>
           </Inline>
           <Inline space="space.100">
-            <LoadingButton appearance="default" isLoading={openingRovo} onClick={handleExplainWithRovo}>
-              Explain with Rovo
-            </LoadingButton>
             <LoadingButton appearance="primary" isLoading={recalculating} onClick={handleRecalculate}>
               Recalculate
             </LoadingButton>
           </Inline>
         </Inline>
-
-        {rovoNotice}
 
         {override ? (
           <SectionMessage appearance="information" title="Release gate override active">
@@ -381,6 +536,8 @@ const IssuePanel = () => {
           </SectionMessage>
         ) : null}
 
+        {renderSummarySection(record)}
+
         <Stack space="space.075">
           <Heading size="xsmall">Suggested Reviewers (not auto-assigned)</Heading>
           {Array.isArray(record.suggestedReviewers) && record.suggestedReviewers.length > 0 ? (
@@ -397,6 +554,8 @@ const IssuePanel = () => {
             <Text>No component lead or recent incident resolvers found.</Text>
           )}
         </Stack>
+
+        {renderPeopleContextSection()}
 
         {isBlockedScore && !override && isProjectAdmin ? (
           <Stack space="space.100">
