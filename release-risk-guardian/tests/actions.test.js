@@ -406,4 +406,65 @@ describe('assessAndApplyActions', () => {
     expect(createdTaskCount).toBe(1);
     expect(commentCount).toBe(1);
   });
+
+  test('saves created checklist key before linking so failed link never orphans or duplicates a second Task', async () => {
+    const storage = createMemoryStorage();
+    let createCalls = 0;
+    const requestJira = jest
+      .fn()
+      .mockImplementationOnce(async () => {
+        createCalls += 1;
+        return makeJsonResponse({ id: '10080', key: 'TEST-80' });
+      })
+      .mockResolvedValueOnce(makeJsonResponse('Link failed', { ok: false, status: 500 }))
+      .mockResolvedValueOnce(makeJsonResponse({ id: '10080', key: 'TEST-80' }));
+
+    const first = await ensureChecklistTask({
+      issueKey: 'TEST-10',
+      projectKey: 'TEST',
+      record: makeRecord(),
+      requestJira,
+      storage,
+      retryOptions: { maxRetries: 0 },
+    });
+
+    expect(first.checklistIssueKey).toBe('TEST-80');
+    expect(first.action).toBe('created');
+    expect(first.linkWarning).toContain('failed to link');
+    expect(storage.store.get(getChecklistStorageKey('TEST-10'))).toBe('TEST-80');
+
+    const second = await ensureChecklistTask({
+      issueKey: 'TEST-10',
+      projectKey: 'TEST',
+      record: makeRecord(),
+      requestJira,
+      storage,
+      retryOptions: { maxRetries: 0 },
+    });
+    expect(second).toEqual({ checklistIssueKey: 'TEST-80', action: 'existing' });
+    expect(createCalls).toBe(1);
+  });
+
+  test('buildAssessmentCommentAdf labels all-unavailable results as Unavailable instead of 0/100 (Low)', () => {
+    const unavailableRecord = makeRecord({
+      components: [],
+      assessment: {
+        score: 0,
+        level: RISK_LEVELS.LOW,
+        reasons: [],
+        missingSources: [
+          { source: SIGNAL_KEYS.INCIDENTS, status: 'unavailable' },
+          { source: SIGNAL_KEYS.OPEN_HIGH_BUGS, status: 'unavailable' },
+          { source: SIGNAL_KEYS.IN_PROGRESS_ITEMS, status: 'unavailable' },
+          { source: SIGNAL_KEYS.BLOCKING_LINKS, status: 'unavailable' },
+          { source: SIGNAL_KEYS.RUNBOOK, status: 'unavailable' },
+        ],
+      },
+    });
+
+    const text = JSON.stringify(buildAssessmentCommentAdf(unavailableRecord));
+    expect(text).toContain('Risk Score: Unavailable');
+    expect(text).not.toContain('0/100 (Low)');
+    expect(text).toContain('Recent Incidents');
+  });
 });

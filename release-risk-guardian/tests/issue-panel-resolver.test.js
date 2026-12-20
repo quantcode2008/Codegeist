@@ -65,6 +65,16 @@ describe('assertUserCanViewIssue', () => {
 
     await expect(assertUserCanViewIssue('TEST-1', requestJiraAsUser)).rejects.toThrow(/HTTP 401/);
   });
+
+  test('throws a clear not-found message with issueKey when Jira returns HTTP 404', async () => {
+    const requestJiraAsUser = jest
+      .fn()
+      .mockResolvedValueOnce(makeJsonResponse('Not found', { ok: false, status: 404 }));
+
+    await expect(assertUserCanViewIssue('TEST-404', requestJiraAsUser)).rejects.toThrow(
+      /Issue TEST-404 was not found/,
+    );
+  });
 });
 
 describe('issue panel resolvers', () => {
@@ -116,6 +126,7 @@ describe('issue panel resolvers', () => {
       settings: DEFAULT_PROJECT_SETTINGS,
       override: null,
       isProjectAdmin: false,
+      minJustificationLength: 15,
     });
   });
 
@@ -136,6 +147,33 @@ describe('issue panel resolvers', () => {
     expect(assessAndApplyActions).not.toHaveBeenCalled();
   });
 
+  test('handleRecalculateAssessment blocks read-only users without ADD_COMMENTS or EDIT_ISSUES', async () => {
+    const assessAndApplyActions = jest.fn();
+    const requestJiraAsUser = jest
+      .fn()
+      .mockResolvedValueOnce(
+        makeJsonResponse({
+          permissions: { BROWSE_PROJECTS: { havePermission: true } },
+        }),
+      )
+      .mockResolvedValueOnce(
+        makeJsonResponse({
+          permissions: {
+            ADD_COMMENTS: { havePermission: false },
+            EDIT_ISSUES: { havePermission: false },
+          },
+        }),
+      );
+
+    await expect(
+      handleRecalculateAssessment(
+        { context: { extension: { issue: { key: 'TEST-3' } } } },
+        { requestJiraAsUser, assessAndApplyActions },
+      ),
+    ).rejects.toThrow(/Add Comments or Edit Issues/);
+    expect(assessAndApplyActions).not.toHaveBeenCalled();
+  });
+
   test('handleRecalculateAssessment executes assessment pipeline for authorized users', async () => {
     const freshRecord = {
       issueKey: 'TEST-4',
@@ -149,6 +187,14 @@ describe('issue panel resolvers', () => {
       .mockResolvedValueOnce(
         makeJsonResponse({
           permissions: { BROWSE_PROJECTS: { havePermission: true } },
+        }),
+      )
+      .mockResolvedValueOnce(
+        makeJsonResponse({
+          permissions: {
+            ADD_COMMENTS: { havePermission: true },
+            EDIT_ISSUES: { havePermission: false },
+          },
         }),
       )
       .mockResolvedValueOnce(
@@ -169,6 +215,7 @@ describe('issue panel resolvers', () => {
       settings: DEFAULT_PROJECT_SETTINGS,
       override: null,
       isProjectAdmin: true,
+      minJustificationLength: 15,
     });
   });
 

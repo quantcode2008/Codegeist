@@ -50,7 +50,7 @@ modules:
           title: Issue Key
           type: string
           required: true
-          description: The Jira issue key to inspect (for example, RRG-12).
+          description: The exact Jira issue key provided by the user or issue context (for example, PROJ-123).
     - key: get-people-context
       name: Get Release People Context
       function: get-people-context-fn
@@ -61,7 +61,7 @@ modules:
           title: Issue Key
           type: string
           required: true
-          description: The Jira issue key to look up people and goal context for.
+          description: The exact Jira issue key provided by the user or issue context.
   function:
     - key: issue-updated-handler
       handler: trigger.handler

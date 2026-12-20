@@ -8,6 +8,58 @@ export const DEFAULT_LOOKBACK_DAYS = 14;
 export const MAX_HISTORY_ENTRIES = 10;
 export const MAX_REVIEWER_SUGGESTIONS = 3;
 export const MIN_OVERRIDE_JUSTIFICATION_LENGTH = 15;
+export const ISSUE_KEY_REGEX = /^[A-Z][A-Z0-9_]+-\d+$/;
+export const TOTAL_RISK_SIGNAL_COUNT = 5;
+
+export const SIGNAL_LABELS = Object.freeze({
+  incidents: 'Recent Incidents',
+  openHighBugs: 'Open High/Highest Bugs',
+  inProgressItems: 'Other In Progress Items',
+  blockingLinks: 'Unresolved Blocking Links',
+  runbook: 'Confluence Runbook',
+  componentLeads: 'Jira Component Leads',
+  jiraAssignee: 'Jira Issue Assignee',
+  twgIssue: 'Teamwork Graph Issue',
+  teams: 'Assignee Teams',
+  recentCommenters: 'Recent Commenters',
+  linkedGoals: 'Linked Goals',
+});
+
+/**
+ * Formats an internal signal key into a user-friendly label.
+ *
+ * @param {string} sourceKey
+ * @returns {string}
+ */
+export function formatSignalLabel(sourceKey) {
+  return SIGNAL_LABELS[sourceKey] || sourceKey;
+}
+
+/**
+ * Validates Jira issue key syntax (e.g., "RRG-12").
+ *
+ * @param {unknown} value
+ * @returns {boolean}
+ */
+export function isValidIssueKey(value) {
+  return typeof value === 'string' && ISSUE_KEY_REGEX.test(value.trim());
+}
+
+/**
+ * Returns true when every deterministic risk signal source in an assessment was unavailable.
+ *
+ * @param {import('./types.js').Assessment|null|undefined} assessment
+ * @returns {boolean}
+ */
+export function areAllSignalsUnavailable(assessment) {
+  if (!assessment || !Array.isArray(assessment.missingSources)) {
+    return false;
+  }
+  return (
+    assessment.reasons?.length === 0 &&
+    assessment.missingSources.length >= TOTAL_RISK_SIGNAL_COUNT
+  );
+}
 
 export const SOURCE_STATUS = Object.freeze({
   AVAILABLE: 'available',

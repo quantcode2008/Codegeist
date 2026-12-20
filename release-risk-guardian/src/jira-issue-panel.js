@@ -7,12 +7,14 @@ import { kvs } from '@forge/kvs';
 import Resolver from '@forge/resolver';
 import { assessAndApplyActions } from './actions.js';
 import { getLatestStorageKey } from './context.js';
+import { fetchWithRetry } from './http.js';
 import {
   checkUserIsProjectAdmin,
   getActiveOverride,
   saveIssueOverride,
 } from './overrides.js';
 import { deriveProjectKeyFromIssueKey, getProjectSettings } from './settings.js';
+import { MIN_OVERRIDE_JUSTIFICATION_LENGTH } from './types.js';
 
 /**
  * Verifies that the current Jira user has `BROWSE_PROJECTS` permission on `issueKey`.
@@ -30,22 +32,71 @@ export async function assertUserCanViewIssue(
     throw new Error('Missing issue key in panel context.');
   }
 
-  const response = await requestJiraAsUser(
-    route`/rest/api/3/mypermissions?permissions=BROWSE_PROJECTS&issueKey=${issueKey}`,
-    {
-      method: 'GET',
-      headers: { Accept: 'application/json' },
-    },
+  const response = await fetchWithRetry(
+    () =>
+      requestJiraAsUser(
+        route`/rest/api/3/mypermissions?permissions=BROWSE_PROJECTS&issueKey=${issueKey}`,
+        {
+          method: 'GET',
+          headers: { Accept: 'application/json' },
+        },
+      ),
+    { label: `Jira view permission check (${issueKey})` },
   );
 
   if (!response.ok) {
-    throw new Error(`Unable to verify issue permissions (HTTP ${response.status}).`);
+    if (response.status === 404) {
+      throw new Error(
+        `Issue ${issueKey} was not found or you do not have permission to view it (HTTP 404).`,
+      );
+    }
+    throw new Error(`Unable to verify issue permissions for ${issueKey} (HTTP ${response.status}).`);
   }
 
   const data = await response.json();
   const canBrowse = data?.permissions?.BROWSE_PROJECTS?.havePermission === true;
   if (!canBrowse) {
     throw new Error(`Forbidden: you do not have permission to view ${issueKey}.`);
+  }
+}
+
+/**
+ * Verifies that the current Jira user can write/modify on `issueKey` (`EDIT_ISSUES` or `ADD_COMMENTS`)
+ * before triggering a mutating Recalculate run.
+ *
+ * @param {string} issueKey
+ * @param {Function} [requestJiraAsUser]
+ * @returns {Promise<void>}
+ */
+export async function assertUserCanRecalculateIssue(
+  issueKey,
+  requestJiraAsUser = (...args) => api.asUser().requestJira(...args),
+) {
+  const response = await fetchWithRetry(
+    () =>
+      requestJiraAsUser(
+        route`/rest/api/3/mypermissions?permissions=ADD_COMMENTS,EDIT_ISSUES&issueKey=${issueKey}`,
+        {
+          method: 'GET',
+          headers: { Accept: 'application/json' },
+        },
+      ),
+    { label: `Jira recalculate permission check (${issueKey})` },
+  );
+
+  if (!response.ok) {
+    throw new Error(
+      `Unable to verify recalculate permissions for ${issueKey} (HTTP ${response.status}).`,
+    );
+  }
+
+  const data = await response.json();
+  const canComment = data?.permissions?.ADD_COMMENTS?.havePermission === true;
+  const canEdit = data?.permissions?.EDIT_ISSUES?.havePermission === true;
+  if (!canComment && !canEdit) {
+    throw new Error(
+      `Forbidden: you need Add Comments or Edit Issues permission on ${issueKey} to recalculate risk.`,
+    );
   }
 }
 
@@ -62,16 +113,18 @@ async function buildPanelMetadata({
   storage,
   requestJiraAsUser,
 }) {
+  const effectiveProjectKey = record?.projectKey ?? projectKey;
   const [settings, override, isProjectAdmin] = await Promise.all([
-    getProjectSettings(projectKey, storage),
+    getProjectSettings(effectiveProjectKey, storage),
     getActiveOverride(issueKey, record, storage),
-    checkUserIsProjectAdmin({ projectKey, issueKey }, requestJiraAsUser).catch(() => false),
+    checkUserIsProjectAdmin({ issueKey }, requestJiraAsUser).catch(() => false),
   ]);
 
   return {
     settings,
     override,
     isProjectAdmin,
+    minJustificationLength: MIN_OVERRIDE_JUSTIFICATION_LENGTH,
   };
 }
 
@@ -121,9 +174,27 @@ export async function handleRecalculateAssessment(req, deps = {}) {
   const storage = deps.storage ?? kvs;
 
   await assertUserCanViewIssue(issueKey, deps.requestJiraAsUser);
+  await assertUserCanRecalculateIssue(issueKey, deps.requestJiraAsUser);
 
   const runAssessment = deps.assessAndApplyActions ?? assessAndApplyActions;
-  const record = await runAssessment(issueKey, deps.assessmentOptions);
+  const readRequestJira =
+    deps.requestJiraAsUser ?? ((...args) => api.asUser().requestJira(...args));
+  const requestConfluence =
+    deps.requestConfluenceAsUser ?? ((...args) => api.asUser().requestConfluence(...args));
+
+  const assessmentOptions = deps.assessAndApplyActions
+    ? deps.assessmentOptions
+    : {
+        ...deps.assessmentOptions,
+        deps: {
+          storage,
+          readRequestJira,
+          requestConfluence,
+          ...deps.assessmentOptions?.deps,
+        },
+      };
+
+  const record = await runAssessment(issueKey, assessmentOptions);
   const meta = await buildPanelMetadata({
     issueKey,
     projectKey,

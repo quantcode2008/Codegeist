@@ -27,9 +27,9 @@ export async function checkUserIsProjectAdmin(
     return false;
   }
 
-  const permissionRoute = projectKey
-    ? route`/rest/api/3/mypermissions?permissions=ADMINISTER_PROJECTS&projectKey=${projectKey}`
-    : route`/rest/api/3/mypermissions?permissions=ADMINISTER_PROJECTS&issueKey=${issueKey}`;
+  const permissionRoute = issueKey
+    ? route`/rest/api/3/mypermissions?permissions=ADMINISTER_PROJECTS&issueKey=${issueKey}`
+    : route`/rest/api/3/mypermissions?permissions=ADMINISTER_PROJECTS&projectKey=${projectKey}`;
 
   const response = await requestJiraAsUser(permissionRoute, {
     method: 'GET',

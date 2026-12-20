@@ -295,6 +295,51 @@ describe('getPeopleContext Rovo action', () => {
       missingSources: [],
     });
   });
+
+  test('extracts validated issueKey and uses configured project lookbackDays in getPeopleContext', async () => {
+    const storage = createMemoryStorage({
+      'settings:project:TEST': {
+        targetStatus: 'Ready for Release',
+        blockThreshold: 70,
+        lookbackDays: 30,
+        createChecklistTask: true,
+      },
+    });
+    const requestJiraAsUser = jest
+      .fn()
+      .mockResolvedValueOnce(
+        makeJsonResponse({ permissions: { BROWSE_PROJECTS: { havePermission: true } } }),
+      )
+      .mockResolvedValueOnce(makeJsonResponse('Internal Error', { ok: false, status: 500 }));
+    const requestTeamworkGraph = jest.fn(async (_query, vars, operationName) => {
+      if (operationName === 'rrguard_getIssueComments') {
+        expect(vars.since).toBe('P30D');
+        return makeGraphJson({
+          jiraWorkItemComments: { edges: [], pageInfo: { hasNextPage: false } },
+        });
+      }
+      if (operationName === 'rrguard_getIssueGoals') {
+        return makeGraphJson({
+          jiraWorkItemGoals: { edges: [], pageInfo: { hasNextPage: false } },
+        });
+      }
+      return makeGraphJson({ jiraWorkItem: null });
+    });
+
+    await expect(
+      getPeopleContext({ issueKey: 'INVALID KEY' }, {}, { requestJiraAsUser }),
+    ).rejects.toThrow(/Invalid issueKey format/);
+
+    const res = await getPeopleContext(
+      { issueKey: 'TEST-43', context: { jira: { issueId: '10043' } } },
+      { installContext: 'ari:cloud:jira::site/cloud-1' },
+      { requestJiraAsUser, requestTeamworkGraph, storage, retryOptions: { maxRetries: 0 } },
+    );
+
+    expect(res.missingSources.map((m) => m.source)).toEqual(
+      expect.arrayContaining(['jiraAssignee', 'twgIssue', 'teams']),
+    );
+  });
 });
 
 function makeGraphJson(data) {

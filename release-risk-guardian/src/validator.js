@@ -6,6 +6,7 @@ import { kvs } from '@forge/kvs';
 import { getLatestStorageKey } from './context.js';
 import { getActiveOverride, isOverrideValidForAssessment } from './overrides.js';
 import { deriveProjectKeyFromIssueKey, getProjectSettings } from './settings.js';
+import { areAllSignalsUnavailable } from './types.js';
 
 /**
  * Evaluates whether a workflow transition is allowed based on the stored risk assessment,
@@ -51,8 +52,36 @@ export async function handler(payload = {}, deps = {}) {
 
   const { score, level } = record.assessment;
   const threshold = settings.blockThreshold;
+  const missingSources = Array.isArray(record.assessment.missingSources)
+    ? record.assessment.missingSources
+    : [];
+
+  if (areAllSignalsUnavailable(record.assessment)) {
+    console.warn(
+      JSON.stringify({
+        event: 'workflow_validator_incomplete_assessment',
+        issueKey,
+        allSourcesUnavailable: true,
+        missingSources: missingSources.map((m) => m.source),
+        message: 'All risk signal sources were unavailable; allowing transition with warning.',
+      }),
+    );
+    return { result: true };
+  }
 
   if (score < threshold) {
+    if (missingSources.length > 0) {
+      console.warn(
+        JSON.stringify({
+          event: 'workflow_validator_incomplete_assessment',
+          issueKey,
+          allSourcesUnavailable: false,
+          score,
+          threshold,
+          missingSources: missingSources.map((m) => m.source),
+        }),
+      );
+    }
     return { result: true };
   }
 

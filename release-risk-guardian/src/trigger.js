@@ -8,6 +8,12 @@ import { assessAndApplyActions } from './actions.js';
 import { deriveProjectKeyFromIssueKey, getProjectSettings } from './settings.js';
 import { DEFAULT_TARGET_STATUS } from './types.js';
 
+const DEDUP_WINDOW_MS = 30000;
+
+export function getTriggerDedupStorageKey(issueKey) {
+  return `trigger:dedup:${issueKey}`;
+}
+
 /**
  * Checks whether the event's changelog indicates that `status` changed to `targetStatus`.
  *
@@ -21,12 +27,19 @@ export function hasStatusChangedTo(event, targetStatus = DEFAULT_TARGET_STATUS) 
     return false;
   }
 
+  const normalizedTarget = typeof targetStatus === 'string' ? targetStatus.trim() : '';
+  if (!normalizedTarget) {
+    return false;
+  }
+
   return items.some((item) => {
     const isStatusField = item?.fieldId === 'status' || item?.field === 'status';
     if (!isStatusField) {
       return false;
     }
-    return item.toString === targetStatus && item.fromString !== targetStatus;
+    const to = typeof item.toString === 'string' ? item.toString.trim() : '';
+    const from = typeof item.fromString === 'string' ? item.fromString.trim() : '';
+    return to === normalizedTarget && from !== normalizedTarget;
   });
 }
 
@@ -59,6 +72,21 @@ export async function handler(event, options = {}) {
       }),
     );
     return { skipped: true, reason: 'Missing issue key' };
+  }
+
+  const changelogId = event?.changelog?.id ? String(event.changelog.id) : null;
+  const dedupKey = getTriggerDedupStorageKey(issueKey);
+  if (changelogId) {
+    const previous = await storage.get(dedupKey);
+    if (
+      previous &&
+      previous.changelogId === changelogId &&
+      typeof previous.recordedAtMs === 'number' &&
+      Date.now() - previous.recordedAtMs < DEDUP_WINDOW_MS
+    ) {
+      return { skipped: true, duplicate: true, changelogId };
+    }
+    await storage.set(dedupKey, { changelogId, recordedAtMs: Date.now() });
   }
 
   const record = await assessAndApplyActions(issueKey, {

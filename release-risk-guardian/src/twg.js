@@ -5,6 +5,13 @@
  */
 
 import api from '@forge/api';
+import {
+  computeRetryDelayMs,
+  defaultSleep,
+  parseRetryAfterMs,
+  raceWithTimeout,
+  RETRYABLE_HTTP_STATUSES,
+} from './http.js';
 import { SOURCE_STATUS } from './types.js';
 
 export const MAX_TWG_PAGE_SIZE = 25;
@@ -91,8 +98,6 @@ export const QUERY_GET_ISSUE_GOALS = `
   }
 `;
 
-const RETRYABLE_HTTP_STATUSES = new Set([429, 502, 503, 504]);
-
 class NonRetryableTwgError extends Error {
   constructor(message) {
     super(message);
@@ -115,27 +120,6 @@ export function buildAtlassianUserAri(accountIdOrAri) {
     return accountIdOrAri;
   }
   return `ari:cloud:identity::user/${accountIdOrAri}`;
-}
-
-function defaultSleep(ms) {
-  return new Promise((resolve) => {
-    setTimeout(resolve, ms);
-  });
-}
-
-function raceWithTimeout(promise, timeoutMs, operationName) {
-  let timerId;
-  const timeoutPromise = new Promise((_, reject) => {
-    timerId = setTimeout(() => {
-      reject(new Error(`Teamwork Graph operation ${operationName} timed out after ${timeoutMs}ms`));
-    }, timeoutMs);
-  });
-
-  return Promise.race([promise, timeoutPromise]).finally(() => {
-    if (timerId !== undefined) {
-      clearTimeout(timerId);
-    }
-  });
 }
 
 /**
@@ -184,7 +168,9 @@ export async function executeTeamworkGraph({
         if (!RETRYABLE_HTTP_STATUSES.has(response.status)) {
           throw new NonRetryableTwgError(message);
         }
-        throw new Error(message);
+        const retryError = new Error(message);
+        retryError.retryAfterMs = parseRetryAfterMs(response);
+        throw retryError;
       }
 
       const payload = await response.json();
@@ -202,7 +188,10 @@ export async function executeTeamworkGraph({
       if (error instanceof NonRetryableTwgError || attempt >= maxRetries) {
         break;
       }
-      const delayMs = baseDelayMs * 2 ** attempt;
+      const delayMs = computeRetryDelayMs(attempt, {
+        retryAfterMs: error?.retryAfterMs ?? null,
+        baseDelayMs,
+      });
       await sleep(delayMs);
     }
   }
@@ -326,11 +315,20 @@ export function summarizeRecentCommenters(commentNodes, limit = 10) {
 export async function fetchPeopleContext({
   issueWorkItemAri,
   fallbackAssignee = null,
+  jiraAssigneeError = null,
   sinceDuration = 'P14D',
   requestTeamworkGraph,
   retryOptions = {},
 }) {
   const missingSources = [];
+
+  if (jiraAssigneeError) {
+    missingSources.push({
+      source: 'jiraAssignee',
+      status: SOURCE_STATUS.UNAVAILABLE,
+      reason: jiraAssigneeError,
+    });
+  }
 
   if (!issueWorkItemAri) {
     const reason = 'Missing Jira issue ARI (cloudId or issueId unavailable)';
@@ -382,8 +380,17 @@ export async function fetchPeopleContext({
   ]);
 
   let twgIssue = null;
+  let twgIssueFound = false;
   if (issueOutcome.status === 'fulfilled') {
     twgIssue = issueOutcome.value?.jiraWorkItem ?? null;
+    twgIssueFound = Boolean(twgIssue);
+    if (!twgIssueFound) {
+      missingSources.push({
+        source: 'twgIssue',
+        status: SOURCE_STATUS.UNAVAILABLE,
+        reason: 'Jira work item not found in Teamwork Graph index',
+      });
+    }
   } else {
     missingSources.push({
       source: 'twgIssue',
@@ -425,10 +432,14 @@ export async function fetchPeopleContext({
       teams = { status: SOURCE_STATUS.UNAVAILABLE, items: [], error: reason };
       missingSources.push({ source: 'teams', status: SOURCE_STATUS.UNAVAILABLE, reason });
     }
-  } else if (issueOutcome.status === 'fulfilled') {
+  } else if (twgIssueFound && !jiraAssigneeError) {
     teams = { status: SOURCE_STATUS.AVAILABLE, items: [] };
   } else {
-    const reason = 'Could not determine assignee because issue lookup failed';
+    const reason =
+      jiraAssigneeError ||
+      (issueOutcome.status === 'fulfilled'
+        ? 'Could not verify assignee because issue was unavailable in Teamwork Graph'
+        : 'Could not determine assignee because issue lookup failed');
     missingSources.push({ source: 'teams', status: SOURCE_STATUS.UNAVAILABLE, reason });
     teams = { status: SOURCE_STATUS.UNAVAILABLE, items: [], error: reason };
   }

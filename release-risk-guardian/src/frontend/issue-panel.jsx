@@ -19,10 +19,15 @@ import ForgeReconciler, {
   useProductContext,
 } from '@forge/react';
 import { invoke, rovo } from '@forge/bridge';
+import {
+  areAllSignalsUnavailable,
+  DEFAULT_BLOCK_THRESHOLD,
+  formatSignalLabel,
+  MIN_OVERRIDE_JUSTIFICATION_LENGTH,
+} from '../types.js';
 
 const ROVO_AGENT_KEY = 'release-risk-guardian-agent';
 const ROVO_AGENT_NAME = 'Release Risk Guardian';
-const MIN_JUSTIFICATION_LENGTH = 15;
 
 const LEVEL_APPEARANCE = {
   Low: 'success',
@@ -51,9 +56,12 @@ const IssuePanel = () => {
   const issueKey = productContext?.extension?.issue?.key ?? null;
 
   const [record, setRecord] = useState(null);
-  const [settings, setSettings] = useState({ blockThreshold: 70 });
+  const [settings, setSettings] = useState({ blockThreshold: DEFAULT_BLOCK_THRESHOLD });
   const [override, setOverride] = useState(null);
   const [isProjectAdmin, setIsProjectAdmin] = useState(false);
+  const [minJustificationLength, setMinJustificationLength] = useState(
+    MIN_OVERRIDE_JUSTIFICATION_LENGTH,
+  );
 
   const [loading, setLoading] = useState(true);
   const [recalculating, setRecalculating] = useState(false);
@@ -72,6 +80,9 @@ const IssuePanel = () => {
     }
     setOverride(response?.override ?? null);
     setIsProjectAdmin(Boolean(response?.isProjectAdmin));
+    if (Number.isInteger(response?.minJustificationLength)) {
+      setMinJustificationLength(response.minJustificationLength);
+    }
   };
 
   const loadAssessment = useCallback(async () => {
@@ -130,10 +141,11 @@ const IssuePanel = () => {
     setOpeningRovo(true);
     setRovoMessage(null);
     try {
-      const isEnabled = typeof rovo?.isEnabled === 'function' ? await rovo.isEnabled() : true;
+      const isEnabled =
+        typeof rovo?.isEnabled === 'function' ? await rovo.isEnabled() : true;
       if (!isEnabled) {
         setRovoMessage(
-          'Rovo is not enabled or available on this Jira site. Ask an administrator to enable Rovo, or review the risk breakdown and checklist directly in this panel.',
+          'Rovo is not enabled for Jira on this site. Ask your organization or site administrator to enable Rovo for Jira in Atlassian Administration (AI and Rovo -> Access) and assign Rovo access to your account.',
         );
         return;
       }
@@ -147,7 +159,7 @@ const IssuePanel = () => {
     } catch (err) {
       const detail = err?.message ? ` (${err.message})` : '';
       setRovoMessage(
-        `Rovo is unavailable right now${detail}. You can still use the deterministic risk score, reasons, and suggested reviewers shown in this panel.`,
+        `Could not open Rovo Chat right now${detail}. Try opening Release Risk Guardian directly from Jira's Rovo agent menu.`,
       );
     } finally {
       setOpeningRovo(false);
@@ -180,8 +192,8 @@ const IssuePanel = () => {
           </SectionMessage>
           {rovoNotice}
           <Inline space="space.100">
-            <LoadingButton appearance="primary" isLoading={recalculating} onClick={handleRecalculate}>
-              Recalculate
+            <LoadingButton appearance="primary" isLoading={loading} onClick={loadAssessment}>
+              Retry
             </LoadingButton>
             <LoadingButton appearance="default" isLoading={openingRovo} onClick={handleExplainWithRovo}>
               Explain with Rovo
@@ -202,7 +214,7 @@ const IssuePanel = () => {
             description="Move this issue to the configured target status or run an assessment now."
             primaryAction={
               <LoadingButton appearance="primary" isLoading={recalculating} onClick={handleRecalculate}>
-                Recalculate
+                Run Assessment
               </LoadingButton>
             }
             secondaryAction={
@@ -239,23 +251,38 @@ const IssuePanel = () => {
   }
 
   const assessment = record.assessment;
-  const lozengeAppearance = LEVEL_APPEARANCE[assessment.level] || 'neutral';
-  const blockThreshold = settings?.blockThreshold ?? 70;
-  const isBlockedScore = assessment.score >= blockThreshold;
+  const allUnavailable = areAllSignalsUnavailable(assessment);
+  const hasMissingSources = (assessment.missingSources?.length ?? 0) > 0;
+  const lozengeAppearance = allUnavailable
+    ? 'removed'
+    : hasMissingSources && assessment.level === 'Low'
+      ? 'warning'
+      : LEVEL_APPEARANCE[assessment.level] || 'neutral';
+  const levelLabel = allUnavailable
+    ? 'Unavailable'
+    : hasMissingSources
+      ? `${assessment.level} (Partial)`
+      : assessment.level;
+  const blockThreshold = settings?.blockThreshold ?? DEFAULT_BLOCK_THRESHOLD;
+  const isBlockedScore = !allUnavailable && assessment.score >= blockThreshold;
   const trimmedJustificationLen = justification.trim().length;
   const componentsLabel =
     Array.isArray(record.components) && record.components.length > 0
       ? record.components.join(', ')
-      : 'None';
+      : allUnavailable
+        ? 'Unavailable'
+        : 'None';
 
   return (
     <Box padding="space.150">
       <Stack space="space.200">
         <Inline spread="space-between" alignBlock="center" shouldWrap>
           <Inline space="space.150" alignBlock="center">
-            <Heading size="large">{assessment.score} / 100</Heading>
+            <Heading size="large">
+              {allUnavailable ? 'Score Unavailable' : `${assessment.score} / 100`}
+            </Heading>
             <Lozenge appearance={lozengeAppearance} isBold>
-              {assessment.level}
+              {levelLabel}
             </Lozenge>
           </Inline>
           <Inline space="space.100">
@@ -307,7 +334,13 @@ const IssuePanel = () => {
         <Stack space="space.075">
           <Heading size="xsmall">Risk Reasons</Heading>
           {assessment.reasons.length === 0 ? (
-            <Text>No risk signals detected for available sources.</Text>
+            <Text>
+              {allUnavailable
+                ? 'All risk data sources were unavailable. Missing data is not zero risk — recalculate or check Jira/Confluence access.'
+                : hasMissingSources
+                  ? 'No risk signals detected in the sources that succeeded, though some sources were unavailable (see below).'
+                  : 'No risk signals detected across all checked sources.'}
+            </Text>
           ) : (
             <List type="unordered">
               {assessment.reasons.map((reason) => (
@@ -339,7 +372,7 @@ const IssuePanel = () => {
               {assessment.missingSources.map((missing) => (
                 <ListItem key={missing.source}>
                   <Text>
-                    {missing.source}: {missing.status}
+                    {formatSignalLabel(missing.source)}: {missing.status}
                     {missing.reason ? ` (${missing.reason})` : ''}
                   </Text>
                 </ListItem>
@@ -369,7 +402,7 @@ const IssuePanel = () => {
           <Stack space="space.100">
             <Heading size="xsmall">Project Admin Override</Heading>
             <Label labelFor="rrg-override-justification">
-              Override justification (minimum {MIN_JUSTIFICATION_LENGTH} characters)
+              Override justification (minimum {minJustificationLength} characters)
             </Label>
             <TextArea
               id="rrg-override-justification"
@@ -380,7 +413,7 @@ const IssuePanel = () => {
               placeholder="Explain why this release can proceed despite the risk score..."
             />
             <HelperMessage>
-              {trimmedJustificationLen}/{MIN_JUSTIFICATION_LENGTH} minimum characters. Any new
+              {trimmedJustificationLen}/{minJustificationLength} minimum characters. Any new
               assessment cancels the override.
             </HelperMessage>
             {overrideError ? (
@@ -392,7 +425,7 @@ const IssuePanel = () => {
               <LoadingButton
                 appearance="warning"
                 isLoading={submittingOverride}
-                isDisabled={trimmedJustificationLen < MIN_JUSTIFICATION_LENGTH}
+                isDisabled={trimmedJustificationLen < minJustificationLength}
                 onClick={handleSubmitOverride}
               >
                 Override Gate

@@ -4,6 +4,7 @@
 
 import api, { route } from '@forge/api';
 import { kvs } from '@forge/kvs';
+import { fetchWithRetry } from './http.js';
 import { clearIssueOverride } from './overrides.js';
 import { scoreReleaseRisk } from './scorer.js';
 import { deriveProjectKeyFromIssueKey, getProjectSettings } from './settings.js';
@@ -15,7 +16,39 @@ import {
   SOURCE_STATUS,
 } from './types.js';
 
-const MAX_JQL_PAGES = 20;
+const MAX_JQL_PAGES = 10;
+const MAX_COMPONENT_CONCURRENCY = 3;
+
+/**
+ * Maps items through an async worker with bounded concurrency to avoid rate-limit bursts.
+ *
+ * @template T, R
+ * @param {T[]} items
+ * @param {number} limit
+ * @param {(item: T, index: number) => Promise<R>} worker
+ * @returns {Promise<PromiseSettledResult<R>[]>}
+ */
+async function mapWithConcurrency(items, limit, worker) {
+  const results = new Array(items.length);
+  let nextIndex = 0;
+
+  async function runNext() {
+    while (nextIndex < items.length) {
+      const current = nextIndex;
+      nextIndex += 1;
+      try {
+        const value = await worker(items[current], current);
+        results[current] = { status: 'fulfilled', value };
+      } catch (reason) {
+        results[current] = { status: 'rejected', reason };
+      }
+    }
+  }
+
+  const workerCount = Math.min(Math.max(1, limit), items.length);
+  await Promise.all(Array.from({ length: workerCount }, () => runNext()));
+  return results;
+}
 
 /**
  * Escapes and wraps a string literal for JQL/CQL queries.
@@ -129,6 +162,7 @@ export async function searchIssuesByJql({
   jql,
   excludeIssueKey,
   maxResults = 50,
+  retryOptions = {},
 }) {
   const items = [];
   const seenKeys = new Set();
@@ -143,14 +177,18 @@ export async function searchIssuesByJql({
       ...(nextPageToken ? { nextPageToken } : {}),
     };
 
-    const response = await requestJira(route`/rest/api/3/search/jql`, {
-      method: 'POST',
-      headers: {
-        Accept: 'application/json',
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(payload),
-    });
+    const response = await fetchWithRetry(
+      () =>
+        requestJira(route`/rest/api/3/search/jql`, {
+          method: 'POST',
+          headers: {
+            Accept: 'application/json',
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify(payload),
+        }),
+      { label: 'Jira JQL search', ...retryOptions },
+    );
 
     if (!response.ok) {
       throw new Error(`Jira JQL search failed (${await readErrorMessage(response)})`);
@@ -197,27 +235,40 @@ export async function searchIssuesByJql({
 }
 
 /**
- * Fetches Jira component leads for each component with an `id`.
+ * Fetches Jira component leads for each component with an `id`, returning both leads and any errors.
  *
  * @param {Object} params
  * @param {Function} params.requestJira
  * @param {Array<{id?: string, name?: string}>} params.componentRefs
- * @returns {Promise<import('./types.js').SuggestedReviewer[]>}
+ * @param {Object} [params.retryOptions]
+ * @returns {Promise<{leads: import('./types.js').SuggestedReviewer[], warnings: string[]}>}
  */
-export async function fetchComponentLeads({ requestJira, componentRefs }) {
+export async function fetchComponentLeadsWithStatus({
+  requestJira,
+  componentRefs,
+  retryOptions = {},
+}) {
   const validRefs = componentRefs.filter((c) => c?.id && c?.name);
   if (validRefs.length === 0) {
-    return [];
+    return { leads: [], warnings: [] };
   }
 
-  const outcomes = await Promise.allSettled(
-    validRefs.map(async (comp) => {
-      const response = await requestJira(route`/rest/api/3/component/${comp.id}`, {
-        method: 'GET',
-        headers: { Accept: 'application/json' },
-      });
+  const outcomes = await mapWithConcurrency(
+    validRefs,
+    MAX_COMPONENT_CONCURRENCY,
+    async (comp) => {
+      const response = await fetchWithRetry(
+        () =>
+          requestJira(route`/rest/api/3/component/${comp.id}`, {
+            method: 'GET',
+            headers: { Accept: 'application/json' },
+          }),
+        { label: `Jira component ${comp.id}`, ...retryOptions },
+      );
       if (!response.ok) {
-        throw new Error(`Failed to fetch component ${comp.id}`);
+        throw new Error(
+          `Component lead lookup failed for "${comp.name}" (${await readErrorMessage(response)})`,
+        );
       }
       const data = await response.json();
       if (!data?.lead?.accountId) {
@@ -228,15 +279,36 @@ export async function fetchComponentLeads({ requestJira, componentRefs }) {
         displayName: data.lead.displayName || 'Component Lead',
         reason: `Component lead for "${comp.name}"`,
       };
-    }),
+    },
   );
 
   const leads = [];
+  const warnings = [];
   for (const outcome of outcomes) {
     if (outcome.status === 'fulfilled' && outcome.value) {
       leads.push(outcome.value);
+    } else if (outcome.status === 'rejected') {
+      warnings.push(outcome.reason?.message || String(outcome.reason));
     }
   }
+  return { leads, warnings };
+}
+
+/**
+ * Fetches Jira component leads for each component with an `id`.
+ *
+ * @param {Object} params
+ * @param {Function} params.requestJira
+ * @param {Array<{id?: string, name?: string}>} params.componentRefs
+ * @param {Object} [params.retryOptions]
+ * @returns {Promise<import('./types.js').SuggestedReviewer[]>}
+ */
+export async function fetchComponentLeads({ requestJira, componentRefs, retryOptions = {} }) {
+  const { leads } = await fetchComponentLeadsWithStatus({
+    requestJira,
+    componentRefs,
+    retryOptions,
+  });
   return leads;
 }
 
@@ -297,12 +369,16 @@ export function buildSuggestedReviewers({
  * @param {Function} requestJira
  * @returns {Promise<string|null>}
  */
-async function fetchSiteBaseUrl(requestJira) {
+async function fetchSiteBaseUrl(requestJira, retryOptions = {}) {
   try {
-    const response = await requestJira(route`/rest/api/3/serverInfo`, {
-      method: 'GET',
-      headers: { Accept: 'application/json' },
-    });
+    const response = await fetchWithRetry(
+      () =>
+        requestJira(route`/rest/api/3/serverInfo`, {
+          method: 'GET',
+          headers: { Accept: 'application/json' },
+        }),
+      { label: 'Jira serverInfo', ...retryOptions },
+    );
     if (!response.ok) {
       return null;
     }
@@ -320,18 +396,26 @@ async function fetchSiteBaseUrl(requestJira) {
  * @param {Object} params
  * @param {Function} params.requestConfluence
  * @param {string[]} params.components
+ * @param {Object} [params.retryOptions]
  * @returns {Promise<import('./types.js').RunbookSignalSource>}
  */
-export async function checkRunbooksPerComponent({ requestConfluence, components }) {
-  const results = await Promise.allSettled(
-    components.map(async (componentName) => {
+export async function checkRunbooksPerComponent({
+  requestConfluence,
+  components,
+  retryOptions = {},
+}) {
+  const results = await mapWithConcurrency(
+    components,
+    MAX_COMPONENT_CONCURRENCY,
+    async (componentName) => {
       const cql = `type = page AND label = "runbook" AND label = ${quoteQueryLiteral(componentName)}`;
-      const response = await requestConfluence(
-        route`/wiki/rest/api/search?cql=${cql}&limit=1`,
-        {
-          method: 'GET',
-          headers: { Accept: 'application/json' },
-        },
+      const response = await fetchWithRetry(
+        () =>
+          requestConfluence(route`/wiki/rest/api/search?cql=${cql}&limit=1`, {
+            method: 'GET',
+            headers: { Accept: 'application/json' },
+          }),
+        { label: `Confluence runbook search (${componentName})`, ...retryOptions },
       );
 
       if (!response.ok) {
@@ -346,7 +430,7 @@ export async function checkRunbooksPerComponent({ requestConfluence, components 
         componentName,
         found: matches.length > 0,
       };
-    }),
+    },
   );
 
   const errors = [];
@@ -408,7 +492,7 @@ export function buildSignalJqlQueries({
   return {
     incidentsJql: `${projectClause}issuetype = Bug AND labels = "incident" AND created >= "-${lookbackDays}d" AND ${componentClause} AND ${excludeSeedClause}`,
     openHighBugsJql: `${projectClause}issuetype = Bug AND statusCategory != Done AND priority in (High, Highest) AND (labels is EMPTY OR labels != "incident") AND ${componentClause} AND ${excludeSeedClause}`,
-    inProgressItemsJql: `${projectClause}issuetype != Bug AND status = "In Progress" AND ${componentClause} AND ${excludeSeedClause}`,
+    inProgressItemsJql: `${projectClause}issuetype != Bug AND statusCategory = "In Progress" AND ${componentClause} AND ${excludeSeedClause}`,
   };
 }
 
@@ -448,18 +532,20 @@ export async function buildIssueContext(issueKey, options = {}) {
   }
 
   const lookbackDays = options.lookbackDays ?? DEFAULT_LOOKBACK_DAYS;
+  const retryOptions = options.retryOptions ?? {};
   const requestJira = options.deps?.requestJira ?? ((...args) => api.asApp().requestJira(...args));
   const requestConfluence =
     options.deps?.requestConfluence ?? ((...args) => api.asApp().requestConfluence(...args));
 
   let issueData;
   try {
-    const issueRes = await requestJira(
-      route`/rest/api/3/issue/${issueKey}?fields=components,issuelinks,project`,
-      {
-        method: 'GET',
-        headers: { Accept: 'application/json' },
-      },
+    const issueRes = await fetchWithRetry(
+      () =>
+        requestJira(route`/rest/api/3/issue/${issueKey}?fields=components,issuelinks,project`, {
+          method: 'GET',
+          headers: { Accept: 'application/json' },
+        }),
+      { label: `Jira issue ${issueKey}`, ...retryOptions },
     );
 
     if (!issueRes.ok) {
@@ -479,6 +565,7 @@ export async function buildIssueContext(issueKey, options = {}) {
         siteBaseUrl: null,
         existingLinks: [],
         suggestedReviewers: [],
+        componentLeadWarnings: [],
       },
     };
   }
@@ -526,19 +613,43 @@ export async function buildIssueContext(issueKey, options = {}) {
     componentLeadsOutcome,
     serverUrlOutcome,
   ] = await Promise.allSettled([
-    searchIssuesByJql({ requestJira, jql: incidentsJql, excludeIssueKey: issueKey }),
-    searchIssuesByJql({ requestJira, jql: openHighBugsJql, excludeIssueKey: issueKey }),
-    searchIssuesByJql({ requestJira, jql: inProgressItemsJql, excludeIssueKey: issueKey }),
-    checkRunbooksPerComponent({ requestConfluence, components }),
-    fetchComponentLeads({ requestJira, componentRefs: rawComponents }),
-    directBaseUrl ? Promise.resolve(directBaseUrl) : fetchSiteBaseUrl(requestJira),
+    searchIssuesByJql({
+      requestJira,
+      jql: incidentsJql,
+      excludeIssueKey: issueKey,
+      retryOptions,
+    }),
+    searchIssuesByJql({
+      requestJira,
+      jql: openHighBugsJql,
+      excludeIssueKey: issueKey,
+      retryOptions,
+    }),
+    searchIssuesByJql({
+      requestJira,
+      jql: inProgressItemsJql,
+      excludeIssueKey: issueKey,
+      retryOptions,
+    }),
+    checkRunbooksPerComponent({ requestConfluence, components, retryOptions }),
+    fetchComponentLeadsWithStatus({
+      requestJira,
+      componentRefs: rawComponents,
+      retryOptions,
+    }),
+    directBaseUrl ? Promise.resolve(directBaseUrl) : fetchSiteBaseUrl(requestJira, retryOptions),
   ]);
 
   const incidentsSource = toIssueSignalSource(incidentsOutcome);
-  const componentLeads =
-    componentLeadsOutcome.status === 'fulfilled' ? componentLeadsOutcome.value : [];
+  const componentLeadsResult =
+    componentLeadsOutcome.status === 'fulfilled'
+      ? componentLeadsOutcome.value
+      : {
+          leads: [],
+          warnings: [componentLeadsOutcome.reason?.message || String(componentLeadsOutcome.reason)],
+        };
   const suggestedReviewers = buildSuggestedReviewers({
-    componentLeads,
+    componentLeads: componentLeadsResult.leads,
     incidents: incidentsSource.status === SOURCE_STATUS.AVAILABLE ? incidentsSource.items : [],
   });
 
@@ -575,6 +686,7 @@ export async function buildIssueContext(issueKey, options = {}) {
       siteBaseUrl,
       existingLinks,
       suggestedReviewers,
+      componentLeadWarnings: componentLeadsResult.warnings,
     },
   };
 }
@@ -630,17 +742,34 @@ export async function saveIssueAssessment(record, storage = kvs) {
  */
 export async function assessAndSaveIssue(issueKey, options = {}) {
   const storage = options.deps?.storage ?? kvs;
-  const projectKey = deriveProjectKeyFromIssueKey(issueKey);
-  const settings = options.settings ?? (await getProjectSettings(projectKey, storage));
+  const derivedProjectKey = deriveProjectKeyFromIssueKey(issueKey);
+  const settings = options.settings ?? (await getProjectSettings(derivedProjectKey, storage));
   const lookbackDays = options.lookbackDays ?? settings.lookbackDays;
   const assessedAt = new Date().toISOString();
-  const contextResult = await buildIssueContext(issueKey, { ...options, lookbackDays });
+  let contextResult = await buildIssueContext(issueKey, { ...options, lookbackDays });
+
+  const resolvedProjectKey = contextResult.meta?.projectKey ?? derivedProjectKey;
+  if (
+    resolvedProjectKey &&
+    resolvedProjectKey !== derivedProjectKey &&
+    !options.settings &&
+    options.lookbackDays === undefined
+  ) {
+    const movedSettings = await getProjectSettings(resolvedProjectKey, storage);
+    if (movedSettings.lookbackDays !== lookbackDays) {
+      contextResult = await buildIssueContext(issueKey, {
+        ...options,
+        lookbackDays: movedSettings.lookbackDays,
+      });
+    }
+  }
 
   /** @type {import('./types.js').StoredAssessmentRecord} */
   const record =
     contextResult.status === 'cannot_assess'
       ? {
           issueKey,
+          ...(resolvedProjectKey ? { projectKey: resolvedProjectKey } : {}),
           components: [],
           status: 'cannot_assess',
           message: contextResult.message,
@@ -651,6 +780,7 @@ export async function assessAndSaveIssue(issueKey, options = {}) {
         }
       : {
           issueKey,
+          ...(resolvedProjectKey ? { projectKey: resolvedProjectKey } : {}),
           components: contextResult.context.components ?? [],
           status: 'assessed',
           message: null,

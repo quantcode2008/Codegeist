@@ -341,4 +341,32 @@ describe('fetchPeopleContext', () => {
       { id: 'a2', name: 'Bob', commentCount: 1, lastCommentedAt: '2026-12-12T00:00:00Z' },
     ]);
   });
+
+  test('marks twgIssue and teams unavailable when jiraWorkItem returns null', async () => {
+    const requestTeamworkGraph = jest.fn(async (_query, _vars, operationName) => {
+      if (operationName === 'rrguard_getIssueSummary') {
+        return makeGraphResponse({ data: { jiraWorkItem: null } });
+      }
+      if (operationName === 'rrguard_getIssueComments') {
+        return makeGraphResponse({
+          data: { jiraWorkItemComments: { edges: [], pageInfo: { hasNextPage: false } } },
+        });
+      }
+      if (operationName === 'rrguard_getIssueGoals') {
+        return makeGraphResponse({
+          data: { jiraWorkItemGoals: { edges: [], pageInfo: { hasNextPage: false } } },
+        });
+      }
+      throw new Error(`Unexpected operation ${operationName}`);
+    });
+
+    const result = await fetchPeopleContext({
+      issueWorkItemAri: 'ari:cloud:jira:c1:issue/99',
+      requestTeamworkGraph,
+      retryOptions: { maxRetries: 0 },
+    });
+
+    expect(result.teams.status).toBe(SOURCE_STATUS.UNAVAILABLE);
+    expect(result.missingSources.map((m) => m.source)).toEqual(['twgIssue', 'teams']);
+  });
 });

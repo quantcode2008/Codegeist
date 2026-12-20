@@ -163,4 +163,36 @@ describe('workflow validator', () => {
     expect(result.result).toBe(false);
     expect(result.errorMessage).toContain('80/100');
   });
+
+  test('logs warning when allowing an assessment with unavailable sources', async () => {
+    const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    const storage = createMemoryStorage({
+      [getLatestStorageKey('TEST-7')]: {
+        issueKey: 'TEST-7',
+        status: 'assessed',
+        assessment: {
+          score: 0,
+          level: RISK_LEVELS.LOW,
+          reasons: [],
+          missingSources: [
+            { source: 'incidents', status: 'unavailable' },
+            { source: 'openHighBugs', status: 'unavailable' },
+            { source: 'inProgressItems', status: 'unavailable' },
+            { source: 'blockingLinks', status: 'unavailable' },
+            { source: 'runbook', status: 'unavailable' },
+          ],
+        },
+        assessedAt: '2026-12-19T00:00:00.000Z',
+      },
+    });
+
+    const result = await handler(
+      { issue: { key: 'TEST-7', fields: { project: { key: 'TEST' } } } },
+      { storage },
+    );
+
+    expect(result).toEqual({ result: true });
+    expect(warnSpy).toHaveBeenCalledTimes(1);
+    expect(warnSpy.mock.calls[0][0]).toContain('workflow_validator_incomplete_assessment');
+  });
 });

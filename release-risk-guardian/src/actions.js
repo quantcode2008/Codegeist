@@ -5,10 +5,11 @@
 import api, { route } from '@forge/api';
 import { kvs } from '@forge/kvs';
 import { buildIssueContext, saveIssueAssessment } from './context.js';
+import { fetchWithRetry } from './http.js';
 import { clearIssueOverride } from './overrides.js';
 import { scoreReleaseRisk } from './scorer.js';
 import { deriveProjectKeyFromIssueKey, getProjectSettings } from './settings.js';
-import { RISK_LEVELS, SIGNAL_KEYS } from './types.js';
+import { areAllSignalsUnavailable, formatSignalLabel, RISK_LEVELS, SIGNAL_KEYS } from './types.js';
 
 const COMMENT_PAGE_SIZE = 100;
 
@@ -112,16 +113,25 @@ export function buildAssessmentCommentAdf(record) {
     content.push(adfParagraph(`Status: ${record.message || 'cannot assess: no component'}`));
   } else {
     const assessment = record.assessment;
+    const allUnavailable = areAllSignalsUnavailable(assessment);
     const componentsLabel =
       Array.isArray(record.components) && record.components.length > 0
         ? record.components.join(', ')
         : 'None';
 
-    content.push(
-      adfParagraph(
-        `Risk Score: ${assessment.score}/100 (${assessment.level}) | Components: ${componentsLabel}`,
-      ),
-    );
+    if (allUnavailable) {
+      content.push(
+        adfParagraph(
+          `Risk Score: Unavailable (all risk data sources failed to load; NOT treated as zero risk) | Components: ${componentsLabel}`,
+        ),
+      );
+    } else {
+      content.push(
+        adfParagraph(
+          `Risk Score: ${assessment.score}/100 (${assessment.level}) | Components: ${componentsLabel}`,
+        ),
+      );
+    }
 
     if (record.checklistIssueKey) {
       content.push(adfParagraph(`Linked Remediation Checklist: ${record.checklistIssueKey}`));
@@ -136,15 +146,27 @@ export function buildAssessmentCommentAdf(record) {
           ),
         ),
       );
+    } else if (allUnavailable) {
+      content.push(
+        adfParagraph(
+          'Risk Signals: Unable to evaluate risk signals because all data sources were unavailable.',
+        ),
+      );
+    } else if (assessment.missingSources.length > 0) {
+      content.push(
+        adfParagraph(
+          'Risk Signals: None detected in the sources that succeeded (see unavailable sources below).',
+        ),
+      );
     } else {
-      content.push(adfParagraph('Risk Signals: None detected for available sources.'));
+      content.push(adfParagraph('Risk Signals: None detected across all checked sources.'));
     }
 
     if (assessment.missingSources.length > 0) {
       content.push(
         adfParagraph(
           `Unavailable sources (not treated as zero risk): ${assessment.missingSources
-            .map((m) => m.source)
+            .map((m) => formatSignalLabel(m.source))
             .join(', ')}`,
         ),
       );
@@ -177,17 +199,21 @@ export function buildAssessmentCommentAdf(record) {
  * @param {Function} params.requestJira
  * @returns {Promise<string|null>}
  */
-async function findExistingAssessmentCommentId({ issueKey, requestJira }) {
+async function findExistingAssessmentCommentId({ issueKey, requestJira, retryOptions = {} }) {
   const marker = buildCommentMarker(issueKey);
   let startAt = 0;
 
   for (let page = 0; page < 10; page += 1) {
-    const response = await requestJira(
-      route`/rest/api/3/issue/${issueKey}/comment?startAt=${startAt}&maxResults=${COMMENT_PAGE_SIZE}`,
-      {
-        method: 'GET',
-        headers: { Accept: 'application/json' },
-      },
+    const response = await fetchWithRetry(
+      () =>
+        requestJira(
+          route`/rest/api/3/issue/${issueKey}/comment?startAt=${startAt}&maxResults=${COMMENT_PAGE_SIZE}`,
+          {
+            method: 'GET',
+            headers: { Accept: 'application/json' },
+          },
+        ),
+      { label: `Jira comments list (${issueKey})`, ...retryOptions },
     );
 
     if (!response.ok) {
@@ -219,6 +245,7 @@ async function findExistingAssessmentCommentId({ issueKey, requestJira }) {
  * @param {import('./types.js').StoredAssessmentRecord} params.record
  * @param {Function} [params.requestJira]
  * @param {{get: Function, set: Function}} [params.storage]
+ * @param {Object} [params.retryOptions]
  * @returns {Promise<{commentId: string, action: 'created'|'updated'}>}
  */
 export async function upsertAssessmentComment({
@@ -226,26 +253,28 @@ export async function upsertAssessmentComment({
   record,
   requestJira = (...args) => api.asApp().requestJira(...args),
   storage = kvs,
+  retryOptions = {},
 }) {
   const storageKey = getCommentStorageKey(issueKey);
   const body = buildAssessmentCommentAdf(record);
 
   let commentId = await storage.get(storageKey);
   if (!commentId) {
-    commentId = await findExistingAssessmentCommentId({ issueKey, requestJira });
+    commentId = await findExistingAssessmentCommentId({ issueKey, requestJira, retryOptions });
   }
 
   if (commentId) {
-    const updateRes = await requestJira(
-      route`/rest/api/3/issue/${issueKey}/comment/${String(commentId)}`,
-      {
-        method: 'PUT',
-        headers: {
-          Accept: 'application/json',
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ body }),
-      },
+    const updateRes = await fetchWithRetry(
+      () =>
+        requestJira(route`/rest/api/3/issue/${issueKey}/comment/${String(commentId)}`, {
+          method: 'PUT',
+          headers: {
+            Accept: 'application/json',
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ body }),
+        }),
+      { label: `Jira update comment (${issueKey})`, ...retryOptions },
     );
 
     if (updateRes.ok) {
@@ -260,14 +289,18 @@ export async function upsertAssessmentComment({
     }
   }
 
-  const createRes = await requestJira(route`/rest/api/3/issue/${issueKey}/comment`, {
-    method: 'POST',
-    headers: {
-      Accept: 'application/json',
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({ body }),
-  });
+  const createRes = await fetchWithRetry(
+    () =>
+      requestJira(route`/rest/api/3/issue/${issueKey}/comment`, {
+        method: 'POST',
+        headers: {
+          Accept: 'application/json',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ body }),
+      }),
+    { label: `Jira create comment (${issueKey})`, ...retryOptions },
+  );
 
   if (!createRes.ok) {
     throw new Error(`Failed to post comment on ${issueKey} (${await readErrorMessage(createRes)})`);
@@ -331,7 +364,7 @@ export function buildChecklistItems(record) {
   if ((assessment?.missingSources ?? []).length > 0) {
     items.push(
       `Manually verify unavailable risk source(s): ${assessment.missingSources
-        .map((m) => m.source)
+        .map((m) => formatSignalLabel(m.source))
         .join(', ')}`,
     );
   }
@@ -422,8 +455,11 @@ export async function ensureChecklistTask({
   projectKey,
   record,
   existingLinks = [],
+  checklistIssueType = 'Task',
+  checklistLinkType = 'Relates',
   requestJira = (...args) => api.asApp().requestJira(...args),
   storage = kvs,
+  retryOptions = {},
 }) {
   const storageKey = getChecklistStorageKey(issueKey);
   const existingStoredKey = await storage.get(storageKey);
@@ -438,10 +474,14 @@ export async function ensureChecklistTask({
   }
 
   if (existingStoredKey) {
-    const checkRes = await requestJira(route`/rest/api/3/issue/${existingStoredKey}?fields=key`, {
-      method: 'GET',
-      headers: { Accept: 'application/json' },
-    });
+    const checkRes = await fetchWithRetry(
+      () =>
+        requestJira(route`/rest/api/3/issue/${existingStoredKey}?fields=key`, {
+          method: 'GET',
+          headers: { Accept: 'application/json' },
+        }),
+      { label: `Jira verify checklist ${existingStoredKey}`, ...retryOptions },
+    );
     if (checkRes.status !== 404) {
       return { checklistIssueKey: existingStoredKey, action: 'existing' };
     }
@@ -458,21 +498,25 @@ export async function ensureChecklistTask({
     throw new Error(`Cannot create checklist Task for ${issueKey}: missing project key`);
   }
 
-  const createRes = await requestJira(route`/rest/api/3/issue`, {
-    method: 'POST',
-    headers: {
-      Accept: 'application/json',
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      fields: {
-        project: { key: targetProjectKey },
-        issuetype: { name: 'Task' },
-        summary: buildChecklistSummary(issueKey, record.assessment.level),
-        description: buildChecklistDescriptionAdf(record),
-      },
-    }),
-  });
+  const createRes = await fetchWithRetry(
+    () =>
+      requestJira(route`/rest/api/3/issue`, {
+        method: 'POST',
+        headers: {
+          Accept: 'application/json',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          fields: {
+            project: { key: targetProjectKey },
+            issuetype: { name: checklistIssueType },
+            summary: buildChecklistSummary(issueKey, record.assessment.level),
+            description: buildChecklistDescriptionAdf(record),
+          },
+        }),
+      }),
+    { label: `Jira create checklist (${issueKey})`, ...retryOptions },
+  );
 
   if (!createRes.ok) {
     throw new Error(
@@ -483,26 +527,34 @@ export async function ensureChecklistTask({
   const createdIssue = await createRes.json();
   const checklistIssueKey = createdIssue.key;
 
-  const linkRes = await requestJira(route`/rest/api/3/issueLink`, {
-    method: 'POST',
-    headers: {
-      Accept: 'application/json',
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      type: { name: 'Relates' },
-      inwardIssue: { key: checklistIssueKey },
-      outwardIssue: { key: issueKey },
-    }),
-  });
+  // Store the created key immediately so retries/re-runs never orphan and duplicate this Task.
+  await storage.set(storageKey, checklistIssueKey);
+
+  const linkRes = await fetchWithRetry(
+    () =>
+      requestJira(route`/rest/api/3/issueLink`, {
+        method: 'POST',
+        headers: {
+          Accept: 'application/json',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          type: { name: checklistLinkType },
+          inwardIssue: { key: checklistIssueKey },
+          outwardIssue: { key: issueKey },
+        }),
+      }),
+    { label: `Jira link checklist (${checklistIssueKey} -> ${issueKey})`, ...retryOptions },
+  );
 
   if (!linkRes.ok) {
-    throw new Error(
-      `Created ${checklistIssueKey} but failed to link to ${issueKey} (${await readErrorMessage(linkRes)})`,
-    );
+    return {
+      checklistIssueKey,
+      action: 'created',
+      linkWarning: `Created ${checklistIssueKey} but failed to link to ${issueKey} (${await readErrorMessage(linkRes)})`,
+    };
   }
 
-  await storage.set(storageKey, checklistIssueKey);
   return { checklistIssueKey, action: 'created' };
 }
 
@@ -514,23 +566,55 @@ export async function ensureChecklistTask({
  * @param {string} issueKey
  * @param {Object} [options]
  * @param {number} [options.lookbackDays]
- * @param {{requestJira?: Function, requestConfluence?: Function, storage?: {get: Function, set: Function}}} [options.deps]
+ * @param {Object} [options.retryOptions]
+ * @param {{requestJira?: Function, readRequestJira?: Function, writeRequestJira?: Function, requestConfluence?: Function, storage?: {get: Function, set: Function}}} [options.deps]
  * @returns {Promise<import('./types.js').StoredAssessmentRecord>}
  */
 export async function assessAndApplyActions(issueKey, options = {}) {
   const storage = options.deps?.storage ?? kvs;
-  const requestJira = options.deps?.requestJira ?? ((...args) => api.asApp().requestJira(...args));
-  const settings =
-    options.settings ?? (await getProjectSettings(deriveProjectKeyFromIssueKey(issueKey), storage));
-  const lookbackDays = options.lookbackDays ?? settings.lookbackDays;
+  const readRequestJira = options.deps?.readRequestJira ?? options.deps?.requestJira;
+  const writeRequestJira =
+    options.deps?.writeRequestJira ??
+    options.deps?.requestJira ??
+    ((...args) => api.asApp().requestJira(...args));
+  const retryOptions = options.retryOptions ?? {};
+
+  const derivedProjectKey = deriveProjectKeyFromIssueKey(issueKey);
+  let settings =
+    options.settings ?? (await getProjectSettings(derivedProjectKey, storage));
+  let lookbackDays = options.lookbackDays ?? settings.lookbackDays;
   const assessedAt = new Date().toISOString();
-  const contextResult = await buildIssueContext(issueKey, { ...options, lookbackDays });
+  const contextDeps = {
+    ...options.deps,
+    ...(readRequestJira ? { requestJira: readRequestJira } : {}),
+  };
+  let contextResult = await buildIssueContext(issueKey, {
+    ...options,
+    deps: contextDeps,
+    lookbackDays,
+    retryOptions,
+  });
+
+  const resolvedProjectKey = contextResult.meta?.projectKey ?? derivedProjectKey;
+  if (resolvedProjectKey && resolvedProjectKey !== derivedProjectKey && !options.settings) {
+    settings = await getProjectSettings(resolvedProjectKey, storage);
+    if (options.lookbackDays === undefined && settings.lookbackDays !== lookbackDays) {
+      lookbackDays = settings.lookbackDays;
+      contextResult = await buildIssueContext(issueKey, {
+        ...options,
+        deps: contextDeps,
+        lookbackDays,
+        retryOptions,
+      });
+    }
+  }
 
   /** @type {import('./types.js').StoredAssessmentRecord} */
   const record =
     contextResult.status === 'cannot_assess'
       ? {
           issueKey,
+          ...(resolvedProjectKey ? { projectKey: resolvedProjectKey } : {}),
           components: [],
           status: 'cannot_assess',
           message: contextResult.message,
@@ -539,11 +623,12 @@ export async function assessAndApplyActions(issueKey, options = {}) {
           siteBaseUrl: contextResult.meta?.siteBaseUrl ?? null,
           commentId: null,
           checklistIssueKey: null,
-          actionWarnings: [],
+          actionWarnings: [...(contextResult.meta?.componentLeadWarnings ?? [])],
           assessedAt,
         }
       : {
           issueKey,
+          ...(resolvedProjectKey ? { projectKey: resolvedProjectKey } : {}),
           components: contextResult.context.components ?? [],
           status: 'assessed',
           message: null,
@@ -552,7 +637,7 @@ export async function assessAndApplyActions(issueKey, options = {}) {
           siteBaseUrl: contextResult.meta?.siteBaseUrl ?? null,
           commentId: null,
           checklistIssueKey: null,
-          actionWarnings: [],
+          actionWarnings: [...(contextResult.meta?.componentLeadWarnings ?? [])],
           assessedAt,
         };
 
@@ -563,10 +648,14 @@ export async function assessAndApplyActions(issueKey, options = {}) {
         projectKey: contextResult.meta?.projectKey ?? null,
         record,
         existingLinks: contextResult.meta?.existingLinks ?? [],
-        requestJira,
+        requestJira: writeRequestJira,
         storage,
+        retryOptions,
       });
       record.checklistIssueKey = checklistOutcome.checklistIssueKey;
+      if (checklistOutcome.linkWarning) {
+        record.actionWarnings.push(checklistOutcome.linkWarning);
+      }
     } catch (error) {
       record.actionWarnings.push(error?.message || String(error));
     }
@@ -576,8 +665,9 @@ export async function assessAndApplyActions(issueKey, options = {}) {
     const commentOutcome = await upsertAssessmentComment({
       issueKey,
       record,
-      requestJira,
+      requestJira: writeRequestJira,
       storage,
+      retryOptions,
     });
     record.commentId = commentOutcome.commentId;
   } catch (error) {

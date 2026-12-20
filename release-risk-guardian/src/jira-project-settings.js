@@ -9,6 +9,7 @@ import { buildIssueContext } from './context.js';
 import { assertUserIsProjectAdmin } from './overrides.js';
 import { scoreReleaseRisk } from './scorer.js';
 import { getProjectSettings, saveProjectSettings } from './settings.js';
+import { isValidIssueKey } from './types.js';
 
 /**
  * Extracts and validates the current project key from resolver context.
@@ -83,6 +84,9 @@ export async function handleTestWithIssueKey(req, deps = {}) {
   if (!issueKey) {
     throw new Error('Please enter an issue key to test.');
   }
+  if (!isValidIssueKey(issueKey)) {
+    throw new Error('Please enter a valid Jira issue key (for example, PROJ-123).');
+  }
 
   const requestJira =
     deps.requestJiraAsUser ?? ((...args) => api.asUser().requestJira(...args));
@@ -104,6 +108,12 @@ export async function handleTestWithIssueKey(req, deps = {}) {
       requestConfluence,
     },
   });
+
+  if (contextResult.meta?.projectKey && contextResult.meta.projectKey !== projectKey) {
+    throw new Error(
+      `Issue ${issueKey} belongs to project ${contextResult.meta.projectKey}, not ${projectKey}. Test issues inside ${projectKey} only.`,
+    );
+  }
 
   if (contextResult.status === 'cannot_assess') {
     return {

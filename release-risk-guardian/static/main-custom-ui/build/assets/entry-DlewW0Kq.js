@@ -1,1 +1,0 @@
-import{i as e,n as t,o as n,r,t as i}from"./bundle-CPNYcgqb.js";var a=n(r()),o=n(e()),s=t(),c=i();function l(){let[e,t]=(0,o.useState)(null);return(0,o.useEffect)(()=>{(0,s.invoke)(`getText`,{example:`my-invoke-variable`}).then(t)},[]),(0,c.jsx)(`div`,{children:e||`Loading...`})}a.render((0,c.jsx)(o.StrictMode,{children:(0,c.jsx)(l,{})}),document.getElementById(`root`));

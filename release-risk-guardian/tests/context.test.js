@@ -434,4 +434,53 @@ describe('fetchComponentLeads and buildSuggestedReviewers', () => {
       reason: 'Resolved recent incident TEST-4',
     });
   });
+
+  test('retries HTTP 429 with Retry-After and surfaces component lead lookup failures', async () => {
+    let searchCalls = 0;
+    const sleep = jest.fn(async () => {});
+    const requestJira = jest.fn(async (routeObj, opts) => {
+      const path = routeObj.value;
+      if (opts.method === 'GET' && path.startsWith('/rest/api/3/issue/TEST-71?fields=')) {
+        return makeJsonResponse({
+          key: 'TEST-71',
+          fields: {
+            project: { key: 'TEST' },
+            components: [{ id: '10', name: 'payments' }],
+            issuelinks: [],
+          },
+        });
+      }
+      if (opts.method === 'GET' && path === '/rest/api/3/component/10') {
+        return makeJsonResponse('Forbidden component', { ok: false, status: 403 });
+      }
+      if (opts.method === 'POST' && path === '/rest/api/3/search/jql') {
+        searchCalls += 1;
+        if (searchCalls === 1) {
+          return {
+            ok: false,
+            status: 429,
+            headers: { get: (name) => (name.toLowerCase() === 'retry-after' ? '1' : null) },
+            json: async () => ({}),
+            text: async () => 'Rate limited',
+          };
+        }
+        return makeJsonResponse({ issues: [] });
+      }
+      return makeJsonResponse({ baseUrl: 'https://example.atlassian.net' });
+    });
+    const requestConfluence = jest
+      .fn()
+      .mockResolvedValueOnce(makeJsonResponse({ results: [{ title: 'Payments Runbook' }] }));
+
+    const result = await buildIssueContext('TEST-71', {
+      retryOptions: { sleep, baseDelayMs: 5, maxRetries: 1 },
+      deps: { requestJira, requestConfluence },
+    });
+
+    expect(result.status).toBe('assessed');
+    expect(result.context.incidents.status).toBe(SOURCE_STATUS.AVAILABLE);
+    expect(sleep).toHaveBeenCalledWith(1000);
+    expect(result.meta.componentLeadWarnings).toHaveLength(1);
+    expect(result.meta.componentLeadWarnings[0]).toContain('payments');
+  });
 });

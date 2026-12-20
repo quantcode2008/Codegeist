@@ -300,4 +300,45 @@ describe('trigger handler', () => {
     ).toBe(true);
     expect(logSpy).toHaveBeenCalledTimes(1);
   });
+
+  test('trims whitespace in status comparisons and deduplicates identical changelog events', async () => {
+    const logSpy = jest.spyOn(console, 'log').mockImplementation(() => {});
+    const storage = createMemoryStorage();
+    const requestJira = jest.fn(async (routeObj, opts) => {
+      if (opts.method === 'GET' && routeObj.value.startsWith('/rest/api/3/issue/TEST-102?fields=')) {
+        return makeJsonResponse({
+          key: 'TEST-102',
+          fields: { project: { key: 'TEST' }, components: [], issuelinks: [] },
+        });
+      }
+      if (opts.method === 'GET' && routeObj.value.startsWith('/rest/api/3/issue/TEST-102/comment')) {
+        return makeJsonResponse({ comments: [], total: 0 });
+      }
+      if (opts.method === 'POST' && routeObj.value === '/rest/api/3/issue/TEST-102/comment') {
+        return makeJsonResponse({ id: '601' });
+      }
+      throw new Error(`Unexpected Jira call: ${opts.method} ${routeObj.value}`);
+    });
+
+    const eventPayload = {
+      issue: { key: 'TEST-102' },
+      changelog: {
+        id: 'cl-777',
+        items: [
+          {
+            fieldId: 'status',
+            fromString: 'In Progress',
+            toString: ' Ready for Release ',
+          },
+        ],
+      },
+    };
+
+    const first = await handler(eventPayload, { deps: { requestJira, storage } });
+    expect(first.skipped).toBe(false);
+
+    const duplicate = await handler(eventPayload, { deps: { requestJira, storage } });
+    expect(duplicate).toEqual({ skipped: true, duplicate: true, changelogId: 'cl-777' });
+    expect(logSpy).toHaveBeenCalledTimes(1);
+  });
 });

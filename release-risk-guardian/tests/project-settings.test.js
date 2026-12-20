@@ -175,4 +175,37 @@ describe('project settings resolvers (admin only)', () => {
     expect(preview.wouldBlock).toBe(true);
     expect(storage.set).not.toHaveBeenCalled();
   });
+
+  test('testWithIssueKey rejects invalid issue key format and cross-project issues', async () => {
+    const storage = createMemoryStorage();
+    const requestJiraAsUser = jest.fn(async (routeObj) => {
+      if (routeObj.value.startsWith('/rest/api/3/mypermissions')) {
+        return makeJsonResponse({ permissions: { ADMINISTER_PROJECTS: { havePermission: true } } });
+      }
+      return makeJsonResponse({
+        key: 'OTHER-5',
+        fields: { project: { key: 'OTHER' }, components: [{ id: '1', name: 'api' }], issuelinks: [] },
+      });
+    });
+
+    await expect(
+      handleTestWithIssueKey(
+        {
+          context: { extension: { project: { key: 'TEST' } } },
+          payload: { issueKey: 'not-an-issue' },
+        },
+        { requestJiraAsUser, storage },
+      ),
+    ).rejects.toThrow(/valid Jira issue key/);
+
+    await expect(
+      handleTestWithIssueKey(
+        {
+          context: { extension: { project: { key: 'TEST' } } },
+          payload: { issueKey: 'OTHER-5' },
+        },
+        { requestJiraAsUser, storage },
+      ),
+    ).rejects.toThrow(/belongs to project OTHER, not TEST/);
+  });
 });

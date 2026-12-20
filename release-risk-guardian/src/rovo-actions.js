@@ -5,11 +5,13 @@
 import api, { route } from '@forge/api';
 import { kvs } from '@forge/kvs';
 import { buildIssueContext, getLatestStorageKey } from './context.js';
+import { fetchWithRetry } from './http.js';
 import { assertUserCanViewIssue } from './jira-issue-panel.js';
 import { getActiveOverride } from './overrides.js';
 import { scoreReleaseRisk } from './scorer.js';
 import { deriveProjectKeyFromIssueKey, getProjectSettings } from './settings.js';
 import { buildJiraIssueAri, fetchPeopleContext } from './twg.js';
+import { DEFAULT_LOOKBACK_DAYS, isValidIssueKey } from './types.js';
 
 const MAX_REASON_ISSUE_KEYS = 10;
 
@@ -24,6 +26,9 @@ export function extractIssueKey(payload) {
   const trimmed = typeof raw === 'string' ? raw.trim().toUpperCase() : '';
   if (!trimmed) {
     throw new Error('Missing required issueKey input.');
+  }
+  if (!isValidIssueKey(trimmed)) {
+    throw new Error('Invalid issueKey format. Expected a Jira issue key (for example, PROJ-123).');
   }
   return trimmed;
 }
@@ -99,11 +104,24 @@ export async function getRiskAssessment(payload, _context, deps = {}) {
   const requestConfluenceAsUser =
     deps.requestConfluenceAsUser ?? ((...args) => api.asUser().requestConfluence(...args));
 
-  await assertUserCanViewIssue(issueKey, requestJiraAsUser);
+  try {
+    await assertUserCanViewIssue(issueKey, requestJiraAsUser);
+  } catch (error) {
+    console.warn(
+      JSON.stringify({
+        event: 'rovo_action_permission_error',
+        action: 'get-risk-assessment',
+        issueKey,
+        error: error?.message || String(error),
+      }),
+    );
+    throw error;
+  }
 
-  const settings = await getProjectSettings(deriveProjectKeyFromIssueKey(issueKey), storage);
   const stored = await storage.get(getLatestStorageKey(issueKey));
   if (stored) {
+    const projectKey = stored.projectKey ?? deriveProjectKeyFromIssueKey(issueKey);
+    const settings = await getProjectSettings(projectKey, storage);
     const activeOverride = await getActiveOverride(issueKey, stored, storage);
     return formatCompactRiskResponse(stored, 'stored_assessment', {
       blockThreshold: settings.blockThreshold,
@@ -111,13 +129,21 @@ export async function getRiskAssessment(payload, _context, deps = {}) {
     });
   }
 
+  const derivedProjectKey = deriveProjectKeyFromIssueKey(issueKey);
+  const initialSettings = await getProjectSettings(derivedProjectKey, storage);
   const contextResult = await (deps.buildIssueContext ?? buildIssueContext)(issueKey, {
-    lookbackDays: settings.lookbackDays,
+    lookbackDays: initialSettings.lookbackDays,
     deps: {
       requestJira: requestJiraAsUser,
       requestConfluence: requestConfluenceAsUser,
     },
   });
+
+  const resolvedProjectKey = contextResult.meta?.projectKey ?? derivedProjectKey;
+  const settings =
+    resolvedProjectKey && resolvedProjectKey !== derivedProjectKey
+      ? await getProjectSettings(resolvedProjectKey, storage)
+      : initialSettings;
 
   const liveRecord =
     contextResult.status === 'cannot_assess'
@@ -164,22 +190,38 @@ export async function getPeopleContext(payload, context, deps = {}) {
   const requestTeamworkGraph =
     deps.requestTeamworkGraph ?? ((...args) => api.asUser().requestTeamworkGraph(...args));
 
-  await assertUserCanViewIssue(issueKey, requestJiraAsUser);
+  try {
+    await assertUserCanViewIssue(issueKey, requestJiraAsUser);
+  } catch (error) {
+    console.warn(
+      JSON.stringify({
+        event: 'rovo_action_permission_error',
+        action: 'get-people-context',
+        issueKey,
+        error: error?.message || String(error),
+      }),
+    );
+    throw error;
+  }
 
   let issueId = payload?.context?.jira?.issueId ?? null;
   let fallbackAssignee = null;
+  let fetchedProjectKey = null;
+  let jiraAssigneeError = null;
 
   try {
-    const issueRes = await requestJiraAsUser(
-      route`/rest/api/3/issue/${issueKey}?fields=assignee`,
-      {
-        method: 'GET',
-        headers: { Accept: 'application/json' },
-      },
+    const issueRes = await fetchWithRetry(
+      () =>
+        requestJiraAsUser(route`/rest/api/3/issue/${issueKey}?fields=assignee,project`, {
+          method: 'GET',
+          headers: { Accept: 'application/json' },
+        }),
+      { label: `Jira issue assignee (${issueKey})`, ...deps.retryOptions },
     );
     if (issueRes.ok) {
       const issueData = await issueRes.json();
       issueId = issueData?.id ?? issueId;
+      fetchedProjectKey = issueData?.fields?.project?.key ?? null;
       const rawAssignee = issueData?.fields?.assignee;
       if (rawAssignee?.accountId) {
         fallbackAssignee = {
@@ -187,9 +229,21 @@ export async function getPeopleContext(payload, context, deps = {}) {
           displayName: rawAssignee.displayName || 'Unknown user',
         };
       }
+    } else {
+      jiraAssigneeError = `Jira issue lookup failed (HTTP ${issueRes.status})`;
     }
+  } catch (error) {
+    jiraAssigneeError = error?.message || String(error);
+  }
+
+  const projectKey = fetchedProjectKey ?? deriveProjectKeyFromIssueKey(issueKey);
+  let lookbackDays = DEFAULT_LOOKBACK_DAYS;
+  try {
+    const storage = deps.storage ?? kvs;
+    const settings = await getProjectSettings(projectKey, storage);
+    lookbackDays = settings.lookbackDays;
   } catch {
-    // Proceed with whatever issueId/context is available; TWG handler marks missing ARI honestly.
+    lookbackDays = DEFAULT_LOOKBACK_DAYS;
   }
 
   const cloudId = extractCloudId(context);
@@ -198,7 +252,8 @@ export async function getPeopleContext(payload, context, deps = {}) {
   const peopleContext = await (deps.fetchPeopleContext ?? fetchPeopleContext)({
     issueWorkItemAri,
     fallbackAssignee,
-    sinceDuration: 'P14D',
+    jiraAssigneeError,
+    sinceDuration: `P${lookbackDays}D`,
     requestTeamworkGraph,
     retryOptions: deps.retryOptions,
   });
